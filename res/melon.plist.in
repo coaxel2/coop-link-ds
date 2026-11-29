@@ -4,6 +4,10 @@
 <dict>
     <key>CFBundleExecutable</key>
     <string>melonDS</string>
+    <key>CFBundleName</key>
+    <string>Coop Link DS</string>
+    <key>CFBundleDisplayName</key>
+    <string>Coop Link DS</string>
     <key>CFBundleIconFile</key>
     <string>melon.icns</string>
     <key>CFBundleIdentifier</key>
