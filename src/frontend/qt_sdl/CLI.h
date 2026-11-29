@@ -34,6 +34,20 @@ struct CommandLineOptions
     std::optional<QString> gbaRomArchivePath;
     bool fullscreen;
     bool boot;
+
+    // Online relay session started on launch (used by the co-op launcher):
+    // host a room, or join one by code, without going through the dialogs.
+    bool onlineHost = false;
+    std::optional<QString> onlineJoinCode;
+    std::optional<QString> onlineName;
+    std::optional<QString> onlineRelay;
+    std::optional<QString> onlineCodeFile;   // the room code is written there once known
+
+    // New Pokémon game: pass the opening (see AutoIntro.h).  "m" or "f".
+    bool battleInfo = false;
+    bool battleModern = false;
+    std::optional<QString> skipIntro;
+    std::optional<QString> introName;
 };
 
 extern CommandLineOptions* ManageArgs(QApplication& melon);

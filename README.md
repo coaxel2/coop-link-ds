@@ -1,3 +1,28 @@
+<h1 align="center">Coop Link DS</h1>
+
+<p align="center">The Nintendo DS emulator of <a href="https://github.com/coaxel2/coop-link-releases">Coop Link</a>: play the Pokémon DS games together online, see each other on the map, trade, battle and join a friend.</p>
+
+**Coop Link DS is a fork of [melonDS](https://github.com/melonDS-emu/melonDS)**, built on the
+[Project PM fork](https://github.com/ComicartOlie/melonDS-Project-PM/tree/platinum-mp) (branch `platinum-mp`).
+All credit for the emulator goes to the melonDS team and to ComicartOlie for Project PM.
+It stays under the same licence, the GNU GPL v3 (see `LICENSE`).
+
+What Coop Link DS adds:
+
+- your friend drawn on your map in the Pokémon DS games (4th and 5th generation), live, with their own look;
+- trade, real 1v1 battles on the spot and "Join" (warp next to a friend), from the A menu;
+- a co-op cable: the DS wireless link between two players online, through a room code;
+- online rooms started from the command line (`--online-host`, `--online-join`);
+- skipping the intro of a new game, battle info in the move menu, Soul Link and level cap mods.
+
+No game, ROM, BIOS or save is included or distributed. You need your own legally dumped games.
+Coop Link is a fan project, not affiliated with or endorsed by Nintendo, Game Freak or The Pokémon Company.
+
+> **FR** : Coop Link DS est l'émulateur DS de Coop Link, un fork de melonDS (et de Project PM) sous licence GPL v3.
+> Il ajoute la co-op en ligne aux jeux Pokémon DS : se voir sur la carte, échanger, combattre, rejoindre un ami.
+
+<hr>
+
 <p align="center"><img src="https://raw.githubusercontent.com/melonDS-emu/melonDS/master/res/icon/melon_128x128.png"></p>
 <h2 align="center"><b>melonDS</b></h2>
 <p align="center">

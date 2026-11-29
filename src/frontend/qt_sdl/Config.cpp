@@ -16,6 +16,9 @@
     with melonDS. If not, see http://www.gnu.org/licenses/.
 */
 
+#include <exception>
+#include <mutex>
+#include <sstream>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -45,6 +48,9 @@ const char* kLegacyConfigFile = "melonDS.ini";
 const char* kLegacyUniqueConfigFile = "melonDS.%d.ini";
 
 toml::value RootTable;
+// The emulation thread and the interface both use the configuration, and a lookup
+// leaves a value empty for a moment: writing the file at that moment throws.
+std::recursive_mutex TableMutex;
 
 DefaultList<int> DefaultInts =
 {
@@ -380,17 +386,20 @@ Array::Array(toml::value& data) : Data(data)
 
 size_t Array::Size()
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     return Data.size();
 }
 
 void Array::Clear()
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     toml::array newarray;
     Data = newarray;
 }
 
 Array Array::GetArray(const int id)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     while (Data.size() < id+1)
         Data.push_back(toml::array());
 
@@ -403,6 +412,7 @@ Array Array::GetArray(const int id)
 
 int Array::GetInt(const int id)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     while (Data.size() < id+1)
         Data.push_back(0);
 
@@ -415,6 +425,7 @@ int Array::GetInt(const int id)
 
 int64_t Array::GetInt64(const int id)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     while (Data.size() < id+1)
         Data.push_back(0);
 
@@ -427,6 +438,7 @@ int64_t Array::GetInt64(const int id)
 
 bool Array::GetBool(const int id)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     while (Data.size() < id+1)
         Data.push_back(false);
 
@@ -439,6 +451,7 @@ bool Array::GetBool(const int id)
 
 std::string Array::GetString(const int id)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     while (Data.size() < id+1)
         Data.push_back("");
 
@@ -451,6 +464,7 @@ std::string Array::GetString(const int id)
 
 double Array::GetDouble(const int id)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     while (Data.size() < id+1)
         Data.push_back(0.0);
 
@@ -463,6 +477,7 @@ double Array::GetDouble(const int id)
 
 void Array::SetInt(const int id, int val)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     while (Data.size() < id+1)
         Data.push_back(0);
 
@@ -472,6 +487,7 @@ void Array::SetInt(const int id, int val)
 
 void Array::SetInt64(const int id, int64_t val)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     while (Data.size() < id+1)
         Data.push_back(0);
 
@@ -481,6 +497,7 @@ void Array::SetInt64(const int id, int64_t val)
 
 void Array::SetBool(const int id, bool val)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     while (Data.size() < id+1)
         Data.push_back(false);
 
@@ -490,6 +507,7 @@ void Array::SetBool(const int id, bool val)
 
 void Array::SetString(const int id, const std::string& val)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     while (Data.size() < id+1)
         Data.push_back("");
 
@@ -499,6 +517,7 @@ void Array::SetString(const int id, const std::string& val)
 
 void Array::SetDouble(const int id, double val)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     while (Data.size() < id+1)
         Data.push_back(0.0);
 
@@ -531,6 +550,7 @@ Table& Table::operator=(const Table& b)
 
 Array Table::GetArray(const std::string& path)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     toml::value& arr = ResolvePath(path);
     if (!arr.is_array())
         arr = toml::array();
@@ -540,6 +560,7 @@ Array Table::GetArray(const std::string& path)
 
 Table Table::GetTable(const std::string& path, const std::string& defpath)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     toml::value& tbl = ResolvePath(path);
     if (!tbl.is_table())
     {
@@ -555,6 +576,7 @@ Table Table::GetTable(const std::string& path, const std::string& defpath)
 
 int Table::GetInt(const std::string& path)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     toml::value& tval = ResolvePath(path);
     if (!tval.is_integer())
         tval = FindDefault(path, 0, DefaultInts);
@@ -573,6 +595,7 @@ int Table::GetInt(const std::string& path)
 
 int64_t Table::GetInt64(const std::string& path)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     toml::value& tval = ResolvePath(path);
     if (!tval.is_integer())
         tval = 0;
@@ -582,6 +605,7 @@ int64_t Table::GetInt64(const std::string& path)
 
 bool Table::GetBool(const std::string& path)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     toml::value& tval = ResolvePath(path);
     if (!tval.is_boolean())
         tval = FindDefault(path, false, DefaultBools);
@@ -591,6 +615,7 @@ bool Table::GetBool(const std::string& path)
 
 std::string Table::GetString(const std::string& path)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     toml::value& tval = ResolvePath(path);
     if (!tval.is_string())
         tval = FindDefault(path, ""s, DefaultStrings);
@@ -600,6 +625,7 @@ std::string Table::GetString(const std::string& path)
 
 double Table::GetDouble(const std::string& path)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     toml::value& tval = ResolvePath(path);
     if (!tval.is_floating())
         tval = FindDefault(path, 0.0, DefaultDoubles);
@@ -609,6 +635,7 @@ double Table::GetDouble(const std::string& path)
 
 void Table::SetInt(const std::string& path, int val)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     std::string rngkey = GetDefaultKey(PathPrefix+path);
     if (IntRanges.count(rngkey) != 0)
     {
@@ -622,24 +649,28 @@ void Table::SetInt(const std::string& path, int val)
 
 void Table::SetInt64(const std::string& path, int64_t val)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     toml::value& tval = ResolvePath(path);
     tval = val;
 }
 
 void Table::SetBool(const std::string& path, bool val)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     toml::value& tval = ResolvePath(path);
     tval = val;
 }
 
 void Table::SetString(const std::string& path, const std::string& val)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     toml::value& tval = ResolvePath(path);
     tval = val;
 }
 
 void Table::SetDouble(const std::string& path, double val)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     toml::value& tval = ResolvePath(path);
     toml::floating_format_info info = {.prec=10};
     tval = toml::value(val, info);
@@ -647,6 +678,7 @@ void Table::SetDouble(const std::string& path, double val)
 
 toml::value& Table::ResolvePath(const std::string& path)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     toml::value* ret = &Data;
     std::string tmp = path;
 
@@ -662,6 +694,7 @@ toml::value& Table::ResolvePath(const std::string& path)
 
 template<typename T> T Table::FindDefault(const std::string& path, T def, DefaultList<T> list)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     std::string defkey = GetDefaultKey(PathPrefix+path);
 
     T ret = def;
@@ -784,6 +817,7 @@ bool LoadLegacy()
 
 bool Load()
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     auto cfgpath = Platform::GetLocalFilePath(kConfigFile);
 
     if (!Platform::CheckFileWritable(cfgpath))
@@ -808,19 +842,34 @@ bool Load()
 
 void Save()
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     auto cfgpath = Platform::GetLocalFilePath(kConfigFile);
     if (!Platform::CheckFileWritable(cfgpath))
         return;
 
+    // Into memory first: a value that cannot be written must neither end the program
+    // nor leave an emptied file behind.
+    std::ostringstream text;
+    try
+    {
+        text << RootTable;
+    }
+    catch (const std::exception& err)
+    {
+        Platform::Log(Platform::LogLevel::Error, "Config: not saved: %s\n", err.what());
+        return;
+    }
+
     std::ofstream file;
     file.open(std::filesystem::u8path(cfgpath), std::ofstream::out | std::ofstream::trunc);
-    file << RootTable;
+    file << text.str();
     file.close();
 }
 
 
 Table GetLocalTable(int instance)
 {
+    std::lock_guard<std::recursive_mutex> lock(TableMutex);
     if (instance == -1)
         return Table(RootTable, "");
 

@@ -460,12 +460,14 @@ void WriteDateTime(int year, int month, int day, int hour, int minute, int secon
 void MP_Begin(void* userdata)
 {
     int inst = ((EmuInstance*)userdata)->getInstanceID();
+    ((EmuInstance*)userdata)->mpPowered = true;
     MPInterface::Get().Begin(inst);
 }
 
 void MP_End(void* userdata)
 {
     int inst = ((EmuInstance*)userdata)->getInstanceID();
+    ((EmuInstance*)userdata)->mpPowered = false;
     MPInterface::Get().End(inst);
 }
 

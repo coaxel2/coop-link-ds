@@ -66,6 +66,10 @@ void MpOnlineHost(const MpOnlineTarget& t, const char* name);
 void MpOnlineJoin(const MpOnlineTarget& t, const char* code, const char* name);
 void MpOnlineStop();
 
+// File where the next hosted room's code is written once the relay assigns it
+// (empty = none).  Used by the co-op launcher to show and copy the code.
+void MpOnlineSetCodeFile(const char* path);
+
 void MpOnlineGetStatus(MpOnlineStatus* out);
 
 // The bridge wire protocol version, as advertised by the LAN beacon.

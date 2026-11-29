@@ -85,8 +85,11 @@ public:
 
     bool StartDiscovery();
     void EndDiscovery();
-    bool StartHost(const char* player, int numplayers);
-    bool StartClient(const char* player, const char* host);
+    // loopbackOnly: listen on 127.0.0.1 only and skip the discovery beacon
+    // (co-op cable: the link to the other player is forwarded locally).
+    bool StartHost(const char* player, int numplayers, bool loopbackOnly = false);
+    // host may be "address" (port 7064) or "address:port".
+    bool StartClient(const char* player, const char* host, int timeoutMs = 20000);
     void EndSession();
 
     std::map<u32, DiscoveryData> GetDiscoveryList();
@@ -138,7 +141,6 @@ private:
 
     u16 ConnectedBitmask;
 
-    int MPRecvTimeout;
     int LastHostID;
     ENetPeer* LastHostPeer;
     std::queue<ENetPacket*> RXQueue;

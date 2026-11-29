@@ -49,11 +49,32 @@ CommandLineOptions* ManageArgs(QApplication& melon)
     parser.addOption(QCommandLineOption({"A", "archive-file-gba"}, "Specify file to load inside an archive given (GBA)", "rom"));
 #endif
 
+    parser.addOption(QCommandLineOption("online-host", "Host an online relay room on launch"));
+    parser.addOption(QCommandLineOption("online-join", "Join the online relay room with this code on launch", "code"));
+    parser.addOption(QCommandLineOption("online-name", "Player name for the online room", "name"));
+    parser.addOption(QCommandLineOption("online-relay", "Relay server (host[:port]) for the online room", "server"));
+    parser.addOption(QCommandLineOption("online-codefile", "File where the hosted room code is written once known", "path"));
+
+    parser.addOption(QCommandLineOption("battle-info", "Pokémon: show what each move would do to the opponent in the move menu"));
+    parser.addOption(QCommandLineOption("battle-modern", "With --battle-info: this game uses the modern type chart"));
+    parser.addOption(QCommandLineOption("skip-intro", "New Pokémon game: pass the opening, with a boy (m) or a girl (f)", "m|f"));
+    parser.addOption(QCommandLineOption("intro-name", "Player name given in the game when the opening is passed", "name"));
+
     parser.process(melon);
 
     CommandLineOptions* options = new CommandLineOptions;
 
     options->fullscreen = parser.isSet("fullscreen");
+
+    options->onlineHost = parser.isSet("online-host");
+    if (parser.isSet("online-join")) options->onlineJoinCode = parser.value("online-join");
+    if (parser.isSet("online-name")) options->onlineName = parser.value("online-name");
+    if (parser.isSet("online-relay")) options->onlineRelay = parser.value("online-relay");
+    if (parser.isSet("online-codefile")) options->onlineCodeFile = parser.value("online-codefile");
+    options->battleInfo = parser.isSet("battle-info");
+    options->battleModern = parser.isSet("battle-modern");
+    if (parser.isSet("skip-intro")) options->skipIntro = parser.value("skip-intro");
+    if (parser.isSet("intro-name")) options->introName = parser.value("intro-name");
 
     QStringList posargs = parser.positionalArguments();
     switch (posargs.size())

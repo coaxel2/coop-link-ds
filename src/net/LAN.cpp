@@ -17,7 +17,10 @@
 */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#include <string>
 
 #ifdef __WIN32__
     #include <winsock2.h>
@@ -96,7 +99,6 @@ LAN::LAN() noexcept : Inited(false)
 
     ConnectedBitmask = 0;
 
-    MPRecvTimeout = 25;
     LastHostID = -1;
     LastHostPeer = nullptr;
 
@@ -222,13 +224,14 @@ void LAN::EndDiscovery()
         Active = false;
 }
 
-bool LAN::StartHost(const char* playername, int numplayers)
+bool LAN::StartHost(const char* playername, int numplayers, bool loopbackOnly)
 {
     if (!Inited) return false;
     if (numplayers > 16) return false;
 
     ENetAddress addr;
     addr.host = ENET_HOST_ANY;
+    if (loopbackOnly) enet_address_set_host(&addr, "127.0.0.1");
     addr.port = kLANPort;
 
     Host = enet_host_create(&addr, 16, 2, 0, 0);
@@ -258,11 +261,11 @@ bool LAN::StartHost(const char* playername, int numplayers)
     Active = true;
     IsHost = true;
 
-    StartDiscovery();
+    if (!loopbackOnly) StartDiscovery();
     return true;
 }
 
-bool LAN::StartClient(const char* playername, const char* host)
+bool LAN::StartClient(const char* playername, const char* host, int timeoutMs)
 {
     if (!Inited) return false;
 
@@ -273,8 +276,16 @@ bool LAN::StartClient(const char* playername, const char* host)
     }
 
     ENetAddress addr;
-    enet_address_set_host(&addr, host);
+    std::string hostName = host ? host : "";
     addr.port = kLANPort;
+    size_t colon = hostName.find(':');
+    if (colon != std::string::npos && hostName.find(':', colon + 1) == std::string::npos)
+    {
+        int port = atoi(hostName.c_str() + colon + 1);
+        if (port > 0 && port < 65536) addr.port = (u16)port;
+        hostName.resize(colon);
+    }
+    enet_address_set_host(&addr, hostName.c_str());
     ENetPeer* peer = enet_host_connect(Host, &addr, 2, 0);
     if (!peer)
     {
@@ -300,7 +311,7 @@ bool LAN::StartClient(const char* playername, const char* host)
     // joiner's handshake past 5 s, and a timed-out join leaks a host slot.
     // Generous here is harmless — a real unreachable host still fails via the
     // ENet connect attempt, just later.
-    const int conntimeout = 20000;
+    const int conntimeout = timeoutMs;
     for (;;)
     {
         u32 curtick = (u32)Platform::GetMSCount();
@@ -672,6 +683,16 @@ void LAN::ProcessHostEvent(ENetEvent& event)
 
                     // broadcast updated player list
                     HostUpdatePlayerList();
+
+                    // Our wifi already runs (Begin went out before this client
+                    // joined): tell the newcomer, or it takes us for gone right
+                    // after our first MP frame (RecvHostPacket).
+                    if (ConnectedBitmask & (1 << MyPlayer.ID))
+                    {
+                        u8 cmd = Cmd_PlayerConnect;
+                        ENetPacket* pkt = enet_packet_create(&cmd, 1, ENET_PACKET_FLAG_RELIABLE);
+                        enet_peer_send(event.peer, Chan_Cmd, pkt);
+                    }
                 }
                 break;
 
@@ -978,7 +999,8 @@ void LAN::ProcessLAN(int type)
         }
     }
 
-    int timeout = (type == 2) ? MPRecvTimeout : 0;
+    // MP.RecvTimeout (setMPInterface), or the co-op cable's latency-based value
+    int timeout = (type == 2) ? RecvTimeout : 0;
     time_last = (u32)Platform::GetMSCount();
 
     ENetEvent event;

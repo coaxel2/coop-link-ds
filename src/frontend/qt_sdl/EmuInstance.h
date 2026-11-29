@@ -305,6 +305,10 @@ public:
     bool fastForwardToggled;
     bool slowmoToggled;
     bool doAudioSync;
+
+    // The game's wifi is powered (Platform MP_Begin .. MP_End): an MP interface
+    // swapped in while it runs must hear about it (CoopCable.h).
+    bool mpPowered = false;
 private:
 
     std::unique_ptr<melonDS::Savestate> backupState;
@@ -380,6 +384,7 @@ private:
 
     friend class EmuThread;
     friend class MainWindow;
+    friend class B2Lab;
 };
 
 #endif //EMUINSTANCE_H

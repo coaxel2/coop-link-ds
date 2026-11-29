@@ -23,6 +23,7 @@
     #include <shellapi.h>
     #include <wctype.h>
 #endif
+#include "SocketCompat.h"
 
 #include <stdlib.h>
 #include <time.h>
@@ -69,6 +70,15 @@
 
 #include "EmuInstance.h"
 #include "MpOnline.h"
+#include "B2Coop.h"
+#include "PmdCoopExplorers.h"
+#include "PmdCoopBlue.h"
+#include "B2Lab.h"
+#include "AutoIntro.h"
+#include "BattleInfo.h"
+#include "ModRoulette.h"
+#include "ModNuzlocke.h"
+#include "CoopCable.h"
 
 using namespace melonDS;
 
@@ -683,6 +693,8 @@ struct UiRequest
 };
 UiRequest gUiReq;
 MpOnlineStatus gUiStatus;
+char gUiCodeFile[512] = "";         // MpOnlineSetCodeFile, applied with the next request
+bool gUiCodeFileSet = false;
 
 void setStr(char* dst, size_t cap, const char* src)
 {
@@ -697,7 +709,7 @@ template<size_t N> void setStr(char (&dst)[N], const char* src) { setStr(dst, N,
 void setNonBlock(SOCKET s)
 {
     u_long nb = 1; ioctlsocket(s, FIONBIO, &nb);
-    BOOL nd = TRUE; setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&nd, sizeof(nd));
+    int nd = 1; setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&nd, sizeof(nd));
 }
 
 enum { RL_DEAD = 0, RL_CONNECTING, RL_HANDSHAKE, RL_UP };
@@ -751,12 +763,9 @@ struct RelayLink
         if (st == RL_DEAD) return false;
         if (st == RL_CONNECTING)
         {
-            fd_set wr, ex; FD_ZERO(&wr); FD_ZERO(&ex);
-            FD_SET(s, &wr); FD_SET(s, &ex);
-            timeval tv = {0, 0};
-            int r = select(0, NULL, &wr, &ex, &tv);
-            if (r > 0 && FD_ISSET(s, &ex)) return false;
-            if (r > 0 && FD_ISSET(s, &wr)) st = RL_HANDSHAKE;
+            int r = socketConnectPoll(s);
+            if (r < 0) return false;
+            if (r > 0) st = RL_HANDSHAKE;
             else return true;
         }
         if (!out.empty())
@@ -1151,7 +1160,7 @@ struct Net
         mode = 1; started = true;
         listener = socket(AF_INET, SOCK_STREAM, 0);
         if (listener == INVALID_SOCKET) { mode = 0; return; }
-        BOOL yes = TRUE;
+        int yes = 1;
         setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, (const char*)&yes, sizeof(yes));
         sockaddr_in a; memset(&a, 0, sizeof(a));
         a.sin_family = AF_INET; a.sin_addr.s_addr = INADDR_ANY; a.sin_port = htons(PORT);
@@ -1227,7 +1236,7 @@ struct Net
         {
             beaconTx = socket(AF_INET, SOCK_DGRAM, 0);
             if (beaconTx == INVALID_SOCKET) return;
-            BOOL b = TRUE; setsockopt(beaconTx, SOL_SOCKET, SO_BROADCAST, (const char*)&b, sizeof(b));
+            int b = 1; setsockopt(beaconTx, SOL_SOCKET, SO_BROADCAST, (const char*)&b, sizeof(b));
         }
         if (frame - lastBeacon < 60) return;
         lastBeacon = frame;
@@ -1619,6 +1628,10 @@ struct Net
         }
         shutdown();
         started = true;
+        {
+            std::lock_guard<std::mutex> lk(gUiMx);
+            if (gUiCodeFileSet) { setStr(codeFile, gUiCodeFile); gUiCodeFileSet = false; }
+        }
         if (r.want == 1) startHostOnline(r.addr, r.disp, r.name);
         else if (r.want == 2) startJoinOnline(r.addr, r.disp, r.code, r.name);
         else
@@ -1653,12 +1666,9 @@ struct Net
             Peer& h = peers[0];
             if (connecting)
             {
-                fd_set wr, ex; FD_ZERO(&wr); FD_ZERO(&ex);
-                FD_SET(h.s, &wr); FD_SET(h.s, &ex);
-                timeval tv = {0,0};
-                int r = select(0, NULL, &wr, &ex, &tv);
-                if (r > 0 && FD_ISSET(h.s, &wr)) { h.up = true; connecting = false; freshPeer = true; printf("[BR] connected to %s\n", joinIP); }
-                else if (r > 0 && FD_ISSET(h.s, &ex)) { dropPeer(0); retryAt = frame + 120; }
+                int r = socketConnectPoll(h.s);
+                if (r > 0) { h.up = true; connecting = false; freshPeer = true; printf("[BR] connected to %s\n", joinIP); }
+                else if (r < 0) { dropPeer(0); retryAt = frame + 120; }
             }
             else if (frame >= retryAt)
             {
@@ -1742,6 +1752,204 @@ struct Net
 Net gNet;
 }
 
+// Co-op link for every game but Project PM: the Black 2 / White 2 presence
+// frames (B2Coop.h) and the co-op cable's signalling (CoopCable.h) ride the
+// same links as the mailbox bundles, with their own tags.  Drains every frame
+// from every link (so lobby control frames never queue behind ours), relays
+// client presence when hosting, and sends ours when it is due.
+void CoopPump()
+{
+    using namespace melonDS;
+    int myRole = mpnet::gNet.myRole();
+    bool b2 = B2Coop::Active();
+    u8 rx[4200];
+    u32 n;
+    for (int pi = 0; pi < 7; pi++)
+    while ((n = mpnet::gNet.recvFrame(pi, rx, sizeof(rx))) > 0)
+    {
+        if (mpnet::gNet.handleCtlFrame(pi, rx, n, myRole)) continue;
+        if (n < 4) continue;
+        int tag = rx[0], r = rx[1];
+        u32 sz = (u32)(rx[2] | (rx[3] << 8));
+        if (r < 1 || r > 8 || r == myRole || n < 4 + sz) continue;
+        // The cable pairs the host with the first joiner: its signalling is
+        // never relayed.
+        if (tag == CoopCable::kTag)
+        {
+            if ((myRole == 1 && r == 2) || (myRole == 2 && r == 1))
+                CoopCable::OnSignal(rx + 4, (int)sz);
+            continue;
+        }
+        if (myRole == 1)
+            for (int pj = 0; pj < 7; pj++)
+                if (pj != pi) mpnet::gNet.enqueue(pj, rx, n);
+        if (tag == B2Coop::kTag && b2)
+            B2Coop::OnPacket(r, rx + 4, (int)sz, mpnet::gNet.rname[r]);
+        if (tag == B2Coop::kTradeTag && b2)
+            B2Coop::TradeReceive(r, rx + 4, (int)sz);
+        if (tag == PmdCoopExplorers::kTag && PmdCoopExplorers::Active())
+            PmdCoopExplorers::OnPacket(r, rx + 4, (int)sz, mpnet::gNet.rname[r]);
+        if (tag == PmdCoopBlue::kTag && PmdCoopBlue::Active())
+            PmdCoopBlue::OnPacket(r, rx + 4, (int)sz, mpnet::gNet.rname[r]);
+        if (tag == ModNuzlocke::kTag)
+            ModNuzlocke::OnPacket(rx + 4, (int)sz, mpnet::gNet.rname[r]);
+    }
+
+    PmdCoopExplorers::SetRoom(mpnet::gNet.anyUp() ? myRole : 0, mpnet::gNet.anyUp() ? 1 : 0);
+    PmdCoopBlue::SetRoom(mpnet::gNet.anyUp() ? myRole : 0, mpnet::gNet.anyUp() ? 1 : 0);
+    if (!mpnet::gNet.anyUp()) return;
+
+    // Online sessions only: on a LAN, melonDS's own LAN mode reaches the host.
+    bool pair = (mpnet::gNet.mode == 1) || (mpnet::gNet.assignedRole == 2);
+    if (mpnet::gNet.online != 0 && pair && !CoopCable::Running())
+        CoopCable::Start(mpnet::gNet.mode == 1);
+
+    u8 out[4 + 1400];
+    int len = CoopCable::TakeSignal(out + 4, 512);
+    if (len > 0)
+    {
+        out[0] = CoopCable::kTag;
+        out[1] = (u8)myRole;
+        out[2] = (u8)(len & 0xFF);
+        out[3] = (u8)(len >> 8);
+        mpnet::gNet.sendAll(out, 4 + len);
+    }
+
+    if (PmdCoopExplorers::Active())
+    {
+        len = PmdCoopExplorers::BuildPacket(out + 4, 64);
+        if (len > 0)
+        {
+            out[0] = PmdCoopExplorers::kTag;
+            out[1] = (u8)myRole;
+            out[2] = (u8)(len & 0xFF);
+            out[3] = (u8)(len >> 8);
+            mpnet::gNet.sendAll(out, 4 + len);
+        }
+    }
+    if (PmdCoopBlue::Active())
+    {
+        len = PmdCoopBlue::BuildPacket(out + 4, 1400);
+        if (len > 0)
+        {
+            out[0] = PmdCoopBlue::kTag;
+            out[1] = (u8)myRole;
+            out[2] = (u8)(len & 0xFF);
+            out[3] = (u8)(len >> 8);
+            mpnet::gNet.sendAll(out, 4 + len);
+        }
+    }
+    if (!b2) return;
+    // The menu between two players: its messages, as they come.
+    while ((len = B2Coop::TradeTake(out + 4, 512)) > 0)
+    {
+        out[0] = B2Coop::kTradeTag;
+        out[1] = (u8)myRole;
+        out[2] = (u8)(len & 0xFF);
+        out[3] = (u8)(len >> 8);
+        mpnet::gNet.sendAll(out, 4 + len);
+    }
+    len = B2Coop::BuildPacket(out + 4, 64);
+    if (len <= 0) return;
+    out[0] = B2Coop::kTag;
+    out[1] = (u8)myRole;
+    out[2] = (u8)(len & 0xFF);
+    out[3] = (u8)(len >> 8);
+    mpnet::gNet.sendAll(out, 4 + len);
+}
+
+// LAN receive timeout for the cable's session: the host waits a whole round
+// trip for each MP reply, so the stock 25 ms only covers a short path.
+int CableRecvTimeout()
+{
+    int rtt = 0;
+    CoopCable::GetState(&rtt);
+    int t = 2 * rtt + 20;
+    return t < 25 ? 25 : (t > 250 ? 250 : t);
+}
+
+void CableNotifyUi(EmuInstance* inst, melonDS::MPInterfaceType type)
+{
+    MainWindow* win = inst->getMainWindow();
+    if (win) QMetaObject::invokeMethod(win, [win, type]() { win->updateMPInterface(type); }, Qt::QueuedConnection);
+}
+
+// The cable's LAN session is started and ended here, on the emulation thread
+// between frames, so the MP interface is never swapped under a wireless
+// exchange in flight (the menu's LAN dialogs swap it from the GUI thread).
+void CableApplyLan(EmuInstance* inst)
+{
+    using namespace melonDS;
+    static MPInterfaceType prevType = MPInterface_Local;    // what the cable's LAN replaced
+    static int prevTimeout = 25;
+    static bool prevAsync = false;
+    static u32 lastTune = 0;
+
+    auto restore = [&]() {
+        MPInterface::Set(prevType);
+        MPInterface::Get().SetRecvTimeout(prevTimeout);
+        MPInterface::Get().SetAsyncMode(prevAsync);
+    };
+
+    CoopCable::LanRequest r;
+    while (CoopCable::TakeLanRequest(&r))
+    {
+        if (CoopCable::LanActive())
+        {
+            if (MPInterface::GetType() == MPInterface_LAN)
+            {
+                ((LAN&)MPInterface::Get()).EndSession();
+                restore();
+                CableNotifyUi(inst, prevType);
+            }
+            CoopCable::LanEnded();
+            CoopCable::Log("LAN session ended");
+        }
+        if (r.kind == 3) continue;
+
+        if (MPInterface::GetType() == MPInterface_LAN)
+        {
+            // The player runs a LAN game of their own: leave it alone.
+            CoopCable::LanStarted(false);
+            continue;
+        }
+        prevType = MPInterface::GetType();
+        prevTimeout = MPInterface::Get().GetRecvTimeout();
+        prevAsync = MPInterface::Get().GetAsyncMode();
+        MPInterface::Set(MPInterface_LAN);
+        LAN& lan = (LAN&)MPInterface::Get();
+        lan.SetAsyncMode(false);            // stock link code desyncs in async mode
+        lan.SetRecvTimeout(CableRecvTimeout());
+        const char* name = mpnet::gNet.myName[0] ? mpnet::gNet.myName : "Joueur";
+        bool ok = (r.kind == 1) ? lan.StartHost(name, 2, true)
+                                : lan.StartClient(name, r.connectTo, 5000);
+        if (ok)
+        {
+            // Wifi already on (C-Gear, a link room): the new session must know.
+            if (inst->mpPowered) lan.Begin(inst->getInstanceID());
+            CoopCable::LanStarted(true);
+        }
+        else
+        {
+            restore();
+            CoopCable::LanStarted(false);
+        }
+        CoopCable::Log("LAN %s %s (timeout %d ms, wifi %s)", r.kind == 1 ? "host" : "client",
+            ok ? "started" : "failed", CableRecvTimeout(), inst->mpPowered ? "on" : "off");
+        CableNotifyUi(inst, MPInterface::GetType());
+    }
+
+    if (CoopCable::LanActive() && MPInterface::GetType() == MPInterface_LAN)
+    {
+        u32 now = SDL_GetTicks();
+        if (now - lastTune >= 1000)
+        {
+            lastTune = now;
+            MPInterface::Get().SetRecvTimeout(CableRecvTimeout());
+        }
+    }
+}
+
 struct BridgeSt
 {
     melonDS::u32 frame = 0;
@@ -1766,6 +1974,16 @@ struct BridgeSt
 };
 BridgeSt gBr;
 
+// Project PM is a Platinum ROM hack: a Platinum cart gets 20 s to show PM's
+// mailboxes before the bridge treats it as a plain game.
+bool PmGrace(melonDS::NDS* nds)
+{
+    melonDS::NDSCart::CartCommon* cart = nds ? nds->NDSCartSlot.GetCart() : nullptr;
+    const char* code = cart ? cart->GetHeader().GameCode : nullptr;
+    bool platinum = code && code[0] == 'C' && code[1] == 'P' && code[2] == 'U';
+    return platinum && gBr.frame < 1200;
+}
+
 void apWr8(melonDS::NDS* nds, melonDS::u32 addr, melonDS::u8 v)
 {
     nds->MainRAM[addr & nds->MainRAMMask] = v;
@@ -1782,13 +2000,19 @@ void BridgePump(melonDS::NDS* nds)
 
     mpnet::gNet.pollRequest();      // Host/Join Online Game... from the menu
     if (!mpnet::gNet.started) mpnet::gNet.startFromEnv();
+
+    // The co-op cable lives as long as the online session that signals it.
+    if (CoopCable::Running() && (mpnet::gNet.online == 0 || mpnet::gNet.mode == 0))
+        CoopCable::Stop();
+
     if (mpnet::gNet.mode == 0)
     {
         // No env config (a real player): follow the melonDS LAN lobby the
         // player used.  Hosting a LAN game starts the TCP bridge host;
         // joining one connects the bridge to the lobby host IP.  The ENet
         // session is left alone; the bridge rides alongside on :7820.
-        if (MPInterface::GetType() == MPInterface_LAN)
+        // The cable's own LAN session (loopback, ending now) is not one.
+        if (MPInterface::GetType() == MPInterface_LAN && !CoopCable::LanActive())
         {
             LAN& lan = (LAN&)MPInterface::Get();
             if (lan.GetIsHost())
@@ -1819,6 +2043,31 @@ void BridgePump(melonDS::NDS* nds)
         mpnet::gNet.freshPeer = false;
         gBr.lastParty.clear();
         gBr.lastPkt.clear();
+        ModNuzlocke::PeerJoined();
+    }
+
+    // Soul Link (ModNuzlocke.h): every game, Project PM included, on the same links.
+    if (mpnet::gNet.anyUp() && ModNuzlocke::Enabled())
+    {
+        static u8 nuzOut[4 + 2200];
+        int myRole = mpnet::gNet.myRole();
+        int len = myRole >= 1 ? ModNuzlocke::BuildPacket(nuzOut + 4, 2200) : 0;
+        if (len > 0)
+        {
+            nuzOut[0] = ModNuzlocke::kTag;
+            nuzOut[1] = (u8)myRole;
+            nuzOut[2] = (u8)(len & 0xFF);
+            nuzOut[3] = (u8)(len >> 8);
+            mpnet::gNet.sendAll(nuzOut, 4 + len);
+        }
+    }
+
+    // Games without Project PM's mailboxes carry the co-op frames instead
+    // (Black 2 / White 2 presence, the cable's signalling).
+    if (B2Coop::Active() || (!gBr.disc && !PmGrace(nds)))
+    {
+        CoopPump();
+        if (B2Coop::Active()) return;
     }
 
     if (!gBr.disc)
@@ -1911,7 +2160,7 @@ void BridgePump(melonDS::NDS* nds)
 
     // receive: apply peers' mailboxes (per peer link; host relays)
     {
-        u8 rx[2100];
+        u8 rx[4200];
         u32 n;
         static melonDS::u8 sGameEver[9] = {0};   // ever game-active latch (strictness)
         for (int pi = 0; pi < 7; pi++)
@@ -1935,6 +2184,12 @@ void BridgePump(melonDS::NDS* nds)
             if (myRole == 1)
                 for (int pj = 0; pj < 7; pj++)
                     if (pj != pi) mpnet::gNet.enqueue(pj, rx, n);
+
+            if (tag == ModNuzlocke::kTag)
+            {
+                ModNuzlocke::OnPacket(rx + 4, (int)sz, mpnet::gNet.rname[r]);
+                continue;
+            }
 
             if (tag >= 1 && tag <= 3)
             {
@@ -2195,6 +2450,13 @@ void MpOnlineStop()
     MpOnlinePost(3, t, "", "");
 }
 
+void MpOnlineSetCodeFile(const char* path)
+{
+    std::lock_guard<std::mutex> lk(mpnet::gUiMx);
+    mpnet::setStr(mpnet::gUiCodeFile, path ? path : "");
+    mpnet::gUiCodeFileSet = (path && path[0]);
+}
+
 void MpOnlineGetStatus(MpOnlineStatus* out)
 {
     if (!out) return;
@@ -2257,7 +2519,10 @@ void EmuThread::run()
     while (emuStatus != emuStatus_Exit)
     {
         if (emuInstance->instanceID == 0)
+        {
+            CableApplyLan(emuInstance);
             MPInterface::Get().Process();
+        }
 
         emuInstance->inputProcess();
 
@@ -2357,9 +2622,18 @@ void EmuThread::run()
 
             // process input and hotkeys
             BridgePump(emuInstance->nds);
-            emuInstance->nds->SetKeyMask(apApply(emuInstance->nds, emuInstance->inputMask));
+            // The L+R panel before the menu between players: the menu gets what the panel let
+            // through, so the A confirming REJOINDRE (kept by the panel until let go) never opens
+            // it as a new press after the trip.
+            emuInstance->nds->SetKeyMask(ModRoulette::Input(emuInstance->nds, B2Coop::TradeInput(emuInstance->nds,
+                B2Coop::LookInput(B2Lab::Input(AutoIntro::Input(emuInstance->inputMask, emuInstance->isTouching, apApply(emuInstance->nds, emuInstance->inputMask))),
+                ModRoulette::IsOpen() || B2Coop::TradeOpen()),
+                ModRoulette::IsOpen() || B2Coop::LookOpen(), mpnet::gNet.anyUp() ? mpnet::gNet.myRole() : -1)));
 
-            if (emuInstance->isTouching)
+            u16 labTouchX, labTouchY;
+            if (AutoIntro::Touch(&labTouchX, &labTouchY) || B2Lab::Touch(&labTouchX, &labTouchY))
+                emuInstance->nds->TouchScreen(labTouchX, labTouchY);
+            else if (emuInstance->isTouching && !ModRoulette::IsOpen() && !B2Coop::LookOpen() && !B2Coop::TradeOpen())
                 emuInstance->nds->TouchScreen(emuInstance->touchX, emuInstance->touchY);
             else
                 emuInstance->nds->ReleaseScreen();
@@ -2425,6 +2699,26 @@ void EmuThread::run()
             if (emuInstance->firmwareSave)
                 emuInstance->firmwareSave->CheckFlush();
 
+            B2Coop::FrameUpdate(emuInstance->nds);
+            PmdCoopExplorers::FrameUpdate(emuInstance->nds);
+            PmdCoopBlue::FrameUpdate(emuInstance->nds);
+            ModNuzlocke::FrameUpdate(emuInstance->nds);
+            BattleInfo::FrameUpdate(emuInstance->nds);
+            {
+                char coopMsg[160];
+                while (B2Coop::TakeMessage(coopMsg, sizeof(coopMsg)))
+                    emuInstance->osdAddMessage(0xFFE08A, "%s", coopMsg);
+                while (PmdCoopExplorers::TakeMessage(coopMsg, sizeof(coopMsg)))
+                    emuInstance->osdAddMessage(0xFFE08A, "%s", coopMsg);
+                while (CoopCable::TakeMessage(coopMsg, sizeof(coopMsg)))
+                    emuInstance->osdAddMessage(0x8AD0FF, "%s", coopMsg);
+                while (AutoIntro::TakeMessage(coopMsg, sizeof(coopMsg)))
+                    emuInstance->osdAddMessage(0xFFE08A, "%s", coopMsg);
+            }
+
+            AutoIntro::AfterFrame(emuInstance->nds);
+            B2Lab::AfterFrame(emuInstance);
+
             emuInstance->drawScreen();
 
 #ifdef MELONCAP
@@ -2443,7 +2737,7 @@ void EmuThread::run()
 
             if (emuInstance->hotkeyPressed(HK_AudioMuteToggle)) emuInstance->toggleAudioMute();
 
-            bool enablefastforward = emuInstance->hotkeyDown(HK_FastForward) | emuInstance->fastForwardToggled;
+            bool enablefastforward = emuInstance->hotkeyDown(HK_FastForward) | emuInstance->fastForwardToggled | AutoIntro::FastForward();
             bool enableslowmo = emuInstance->hotkeyDown(HK_SlowMo) | emuInstance->slowmoToggled;
 
             if (useOpenGL)
@@ -2464,6 +2758,8 @@ void EmuThread::run()
             emuInstance->updateFastForwardMute(fastforward);
 
             if (slowmo) emuInstance->curFPS = emuInstance->slowmoFPS;
+            // The opening is passed as fast as the PC can, whatever the player's setting.
+            else if (AutoIntro::FastForward()) emuInstance->curFPS = 1000.0;
             else if (fastforward) emuInstance->curFPS = emuInstance->fastForwardFPS;
             else if (!emuInstance->doLimitFPS && !emuInstance->doAudioSync) emuInstance->curFPS = 1000.0;
             else emuInstance->curFPS = emuInstance->targetFPS;
@@ -2548,6 +2844,13 @@ void EmuThread::run()
         }
 
         handleMessages();
+    }
+
+    // The cable's worker must not outlive the emulation thread.
+    if (emuInstance->instanceID == 0)
+    {
+        CoopCable::Stop();
+        CableApplyLan(emuInstance);
     }
 }
 

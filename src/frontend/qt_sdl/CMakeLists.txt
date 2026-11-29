@@ -11,6 +11,15 @@ set(SOURCES_QT_SDL
     EmuInstanceAudio.cpp
     EmuInstanceInput.cpp
     EmuThread.cpp
+    B2Coop.cpp
+    PmdCoopExplorers.cpp
+    PmdCoopBlue.cpp
+    B2Lab.cpp
+    AutoIntro.cpp
+    BattleInfo.cpp
+    ModRoulette.cpp
+    ModNuzlocke.cpp
+    CoopCable.cpp
     CheatImportDialog.cpp
     CheatsDialog.cpp
     Config.cpp

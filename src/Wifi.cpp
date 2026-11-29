@@ -259,8 +259,16 @@ void Wifi::DoSavestate(Savestate* file)
     file->VarArray(RAM, 0x2000);
     file->VarArray(IO, 0x1000);
 
+    bool wasOn = PowerOn;
     file->Bool32(&Enabled);
     file->Bool32(&PowerOn);
+    if (!file->Saving && PowerOn != wasOn)
+    {
+        // keep the MP interface's view of our power in step (LAN peers'
+        // connected masks), as UpdatePowerOn would have
+        if (PowerOn) Platform::MP_Begin(NDS.UserData);
+        else         Platform::MP_End(NDS.UserData);
+    }
 
     file->Var16(&Random);
 

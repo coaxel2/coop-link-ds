@@ -96,6 +96,7 @@ protected:
     float screenMatrix[kMaxScreenTransforms][6];
     int screenKind[kMaxScreenTransforms];
     int numScreens;
+    bool topMuchBigger() const;     // the bottom screen is small or hidden in this layout
 
     bool touching = false;
 
@@ -222,7 +223,7 @@ private:
     GLuint screenVertexBuffer, screenVertexArray;
     GLuint screenTexture;
     GLuint screenShaderProgram;
-    GLint screenShaderTransformULoc, screenShaderScreenSizeULoc;
+    GLint screenShaderTransformULoc, screenShaderScreenSizeULoc, screenShaderUseAlphaULoc;
 
     QMutex screenSettingsLock;
     WindowInfo windowInfo;

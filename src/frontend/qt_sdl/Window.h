@@ -212,6 +212,11 @@ private:
     // Online relay lobby: a modeless status window keeps the room code (the
     // thing the host has to share) visible for the whole session.
     void showOnlineStatus();
+public:
+    // Command-line twin of the Host/Join Online Game dialogs (co-op launcher).
+    void startOnlineFromCLI(bool host, const QString& code, const QString& name,
+                            const QString& relay, const QString& codeFile);
+private:
     QString onlineDefaultName();
     QString onlineRelayServer();
     void onlineSaveRelay(const QString& srv);

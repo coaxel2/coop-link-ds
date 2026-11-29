@@ -61,6 +61,12 @@
 #include "Net.h"
 
 #include "CLI.h"
+#include "AutoIntro.h"
+#include "BattleInfo.h"
+#include "ModRoulette.h"
+#include "B2Coop.h"
+#include "ModNuzlocke.h"
+#include "B2Lab.h"
 
 #include "Net_PCap.h"
 #include "Net_Slirp.h"
@@ -179,6 +185,14 @@ void broadcastInstanceCommand(int cmd, QVariant& param, int sourceinst)
 
 void pathInit()
 {
+    // The launcher keeps this instance's configuration with its own data.
+    const QString launcherHome = qEnvironmentVariable("POKECOOP_MELON_HOME");
+    if (!launcherHome.isEmpty() && QDir().mkpath(launcherHome))
+    {
+        emuDirectory = QDir(launcherHome).absolutePath();
+        return;
+    }
+
     // First, check for the portable directory next to the executable.
     QString appdirpath = QCoreApplication::applicationDirPath();
     QString portablepath = appdirpath + QDir::separator() + "portable";
@@ -328,6 +342,7 @@ int main(int argc, char** argv)
         printf("did you just call me a derp???\n");
 
     MelonApplication melon(argc, argv);
+    B2Lab::GuardDialogs();
     pathInit();
 
     CLI::CommandLineOptions* options = CLI::ManageArgs(melon);
@@ -419,10 +434,25 @@ int main(int argc, char** argv)
 
         if (memberSyntaxUsed) printf("Warning: use the a.zip|b.nds format at your own risk!\n");
 
+        ModRoulette::Configure();
+        B2Coop::Configure();
+        ModNuzlocke::Configure();
+
+        if (options->battleInfo)
+            BattleInfo::Configure(options->battleModern);
+
+        if (options->skipIntro.has_value())
+            AutoIntro::Configure(options->skipIntro.value() == "f", options->introName.value_or("").toStdString());
+
         win->preloadROMs(dsfile, gbafile, options->boot);
 
         if (options->fullscreen)
             win->toggleFullscreen();
+
+        if (options->onlineHost || options->onlineJoinCode.has_value())
+            win->startOnlineFromCLI(options->onlineHost, options->onlineJoinCode.value_or(""),
+                options->onlineName.value_or(""), options->onlineRelay.value_or(""),
+                options->onlineCodeFile.value_or(""));
     }
 
     int ret = melon.exec();

@@ -48,6 +48,7 @@ void main()
 const char* kScreenFS = R"(#version 140
 
 uniform sampler2DArray ScreenTex;
+uniform bool uUseAlpha;
 
 smooth in vec3 fTexcoord;
 
@@ -57,7 +58,7 @@ void main()
 {
     vec4 pixel = texture(ScreenTex, fTexcoord);
 
-    oColor = vec4(pixel.rgb, 1.0);
+    oColor = vec4(pixel.rgb, uUseAlpha ? pixel.a : 1.0);
 }
 )";
 

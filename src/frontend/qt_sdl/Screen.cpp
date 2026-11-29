@@ -43,6 +43,12 @@
 #include "OSD_shaders.h"
 #include "font.h"
 #include "version.h"
+#include "B2Coop.h"
+#include "PmdCoopExplorers.h"
+#include "PmdCoopBlue.h"
+#include "BattleInfo.h"
+#include "ModRoulette.h"
+#include "ModNuzlocke.h"
 
 using namespace melonDS;
 
@@ -803,7 +809,10 @@ void ScreenPanelNative::paintEvent(QPaintEvent* event)
     painter.fillRect(event->rect(), QColor::fromRgb(0, 0, 0));
 
     auto emuThread = emuInstance->getEmuThread();
-    
+
+    // A last repaint can arrive while the program quits: the thread is already gone.
+    if (!emuThread) return;
+
     if (emuThread->emuIsActive())
     {
         emuInstance->renderLock.lock();
@@ -813,6 +822,12 @@ void ScreenPanelNative::paintEvent(QPaintEvent* event)
         {
             memcpy(screen[0].scanLine(0), topBuffer, 256 * 192 * 4);
             memcpy(screen[1].scanLine(0), bottomBuffer, 256 * 192 * 4);
+            B2Coop::DrawOverlay((u32*)screen[0].scanLine(0));
+            BattleInfo::Draw((u32*)screen[0].scanLine(0), (u32*)screen[1].scanLine(0), topMuchBigger());
+            ModRoulette::Draw((u32*)screen[0].scanLine(0), (u32*)screen[1].scanLine(0));
+            ModNuzlocke::Draw((u32*)screen[0].scanLine(0), (u32*)screen[1].scanLine(0));
+            PmdCoopExplorers::Draw((u32*)screen[0].scanLine(0), (u32*)screen[1].scanLine(0));
+            PmdCoopBlue::Draw((u32*)screen[0].scanLine(0), (u32*)screen[1].scanLine(0));
         }
         bufferLock.unlock();
 
@@ -935,6 +950,8 @@ void ScreenPanelGL::initOpenGL()
 
     screenShaderScreenSizeULoc = glGetUniformLocation(screenShaderProgram, "uScreenSize");
     screenShaderTransformULoc = glGetUniformLocation(screenShaderProgram, "uTransform");
+    screenShaderUseAlphaULoc = glGetUniformLocation(screenShaderProgram, "uUseAlpha");
+    glUniform1i(screenShaderUseAlphaULoc, 0);
 
     const float vertices[] =
     {
@@ -1101,6 +1118,19 @@ void ScreenPanelGL::osdDeleteItem(OSDItem* item)
     ScreenPanel::osdDeleteItem(item);
 }
 
+// In a layout where the bottom screen is small, its figures would be unreadable.
+bool ScreenPanel::topMuchBigger() const
+{
+    float biggest[2] = { 0, 0 };
+    for (int i = 0; i < numScreens; i++)
+    {
+        const float* m = screenMatrix[i];
+        const float scale = std::sqrt(m[0] * m[0] + m[1] * m[1]);
+        if (scale > biggest[screenKind[i]]) biggest[screenKind[i]] = scale;
+    }
+    return biggest[0] > biggest[1] * 1.4f;
+}
+
 void ScreenPanelGL::drawScreen()
 {
     if (!glContext) return;
@@ -1132,7 +1162,8 @@ void ScreenPanelGL::drawScreen()
         glUniform2f(screenShaderScreenSizeULoc, w / factor, h / factor);
 
         void* topbuf; void* bottombuf;
-        if (nds->GPU.GetFramebuffers(&topbuf, &bottombuf))
+        const bool softwareFrame = nds->GPU.GetFramebuffers(&topbuf, &bottombuf);
+        if (softwareFrame)
         {
             // if we're doing a regular render, use the provided framebuffers
             // otherwise, GetFramebuffers() will set up the required state
@@ -1140,10 +1171,22 @@ void ScreenPanelGL::drawScreen()
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D_ARRAY, screenTexture);
 
+            // Co-op partners are drawn onto a copy of the top screen.
+            static u32 topWithOverlay[256 * 192];
+            memcpy(topWithOverlay, topbuf, sizeof(topWithOverlay));
+            B2Coop::DrawOverlay(topWithOverlay);
+            static u32 bottomWithOverlay[256 * 192];
+            memcpy(bottomWithOverlay, bottombuf, sizeof(bottomWithOverlay));
+            BattleInfo::Draw(topWithOverlay, bottomWithOverlay, topMuchBigger());
+            ModRoulette::Draw(topWithOverlay, bottomWithOverlay);
+            ModNuzlocke::Draw(topWithOverlay, bottomWithOverlay);
+            PmdCoopExplorers::Draw(topWithOverlay, bottomWithOverlay);
+            PmdCoopBlue::Draw(topWithOverlay, bottomWithOverlay);
+
             glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, 256, 192, 1, GL_BGRA,
-                            GL_UNSIGNED_BYTE, topbuf);
+                            GL_UNSIGNED_BYTE, topWithOverlay);
             glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 1, 256, 192, 1, GL_BGRA,
-                            GL_UNSIGNED_BYTE, bottombuf);
+                            GL_UNSIGNED_BYTE, bottomWithOverlay);
         }
         else
         {
@@ -1166,6 +1209,40 @@ void ScreenPanelGL::drawScreen()
         {
             glUniformMatrix2x3fv(screenShaderTransformULoc, 1, GL_TRUE, screenMatrix[i]);
             glDrawArrays(GL_TRIANGLES, screenKind[i] == 0 ? 0 : 2 * 3, 2 * 3);
+        }
+
+        if (!softwareFrame)
+        {
+            // OpenGL renderer: the frame is already on the GPU, so the co-op
+            // partners are blended over the top screen in a second pass.
+            static u32 overlay[256 * 192];
+            static u32 overlayBottom[256 * 192];
+            memset(overlay, 0, sizeof(overlay));
+            memset(overlayBottom, 0, sizeof(overlayBottom));
+            B2Coop::DrawOverlay(overlay, true);
+            BattleInfo::Draw(overlay, overlayBottom, topMuchBigger());
+            ModRoulette::Draw(overlay, overlayBottom);
+            ModNuzlocke::Draw(overlay, overlayBottom);
+            PmdCoopExplorers::Draw(overlay, overlayBottom);
+            PmdCoopBlue::Draw(overlay, overlayBottom);
+
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D_ARRAY, screenTexture);
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, filter);
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, filter);
+            glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, 256, 192, 1, GL_BGRA, GL_UNSIGNED_BYTE, overlay);
+            glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 1, 256, 192, 1, GL_BGRA, GL_UNSIGNED_BYTE, overlayBottom);
+
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glUniform1i(screenShaderUseAlphaULoc, 1);
+            for (int i = 0; i < numScreens; i++)
+            {
+                glUniformMatrix2x3fv(screenShaderTransformULoc, 1, GL_TRUE, screenMatrix[i]);
+                glDrawArrays(GL_TRIANGLES, screenKind[i] == 0 ? 0 : 2 * 3, 2 * 3);
+            }
+            glUniform1i(screenShaderUseAlphaULoc, 0);
+            glDisable(GL_BLEND);
         }
 
         screenSettingsLock.unlock();

@@ -82,6 +82,7 @@
 //#include "main_shaders.h"
 
 #include "EmuInstance.h"
+#include "B2Lab.h"
 #include "ArchiveUtil.h"
 #include "CameraManager.h"
 #include "Window.h"
@@ -684,6 +685,18 @@ MainWindow::MainWindow(int id, EmuInstance* inst, QWidget* parent) :
             restoreGeometry(dec);
         // if the window was closed in fullscreen do not restore this
         setWindowState(windowState() & ~Qt::WindowFullScreen);
+    }
+
+    // Test lab (B2Lab.h): off screen from the very first frame, never active, and
+    // neither in the taskbar nor in Alt+Tab, so a test run never shows anything to
+    // whoever uses the computer.
+    if (B2Lab::Enabled())
+    {
+        // A tool window that takes no focus: Qt gives it that style from its very
+        // first appearance (set by hand, Qt would replace it when showing it).
+        setWindowFlags(windowFlags() | Qt::Tool | Qt::WindowDoesNotAcceptFocus);
+        setAttribute(Qt::WA_ShowWithoutActivating);
+        setGeometry(-20000, 100, 540, 860);
     }
 
     show();
@@ -1992,8 +2005,42 @@ void MainWindow::onOnlineStartClient()
     showOnlineStatus();
 }
 
+void MainWindow::startOnlineFromCLI(bool host, const QString& codeIn, const QString& nameIn,
+                                    const QString& relayIn, const QString& codeFile)
+{
+    QString srv = relayIn.trimmed();
+    if (srv.isEmpty()) srv = onlineRelayServer();
+    QString name = nameIn.trimmed();
+    if (name.isEmpty()) name = onlineDefaultName();
+    if (name.isEmpty()) name = "Player";
+    QString code = codeIn.trimmed().toUpper();
+    if (!host && code.length() != 5)
+    {
+        QMessageBox::warning(this, "Join Online Game", "Room codes are 5 characters long.");
+        return;
+    }
+
+    // Resolve here, on the UI thread: the emulation thread must never block on DNS.
+    MpOnlineTarget target;
+    if (!MpOnlineResolve(srv.toStdString().c_str(), MpOnlineDefaultPort, &target))
+    {
+        QMessageBox::warning(this, host ? "Host Online Game" : "Join Online Game",
+            "Could not find the relay server " + srv + ".\nCheck the address and your connection.");
+        return;
+    }
+
+    globalCfg.SetQString("Online.PlayerName", name);
+    Config::Save();
+
+    MpOnlineSetCodeFile(codeFile.toStdString().c_str());
+    if (host) MpOnlineHost(target, name.toStdString().c_str());
+    else MpOnlineJoin(target, code.toStdString().c_str(), name.toStdString().c_str());
+    showOnlineStatus();
+}
+
 void MainWindow::showOnlineStatus()
 {
+    if (B2Lab::Enabled()) return;           // a top-level window: it would land on the desktop
     if (!onlineStatusDlg)
     {
         onlineStatusDlg = new QDialog(this);

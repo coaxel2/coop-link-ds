@@ -209,6 +209,14 @@ void ARMJIT_Memory::SigsegvHandler(int sig, siginfo_t* info, void* rawContext)
         return;
     }
 
+    if (!NDS::Current)
+    {
+        // Not an emulated access: nothing is running yet.  Without this, the read
+        // below faults again in here, forever, and the program hangs instead of crashing.
+        signal(sig, SIG_DFL);
+        return;
+    }
+
     ucontext_t* context = (ucontext_t*)rawContext;
 
     FaultDescription desc {};

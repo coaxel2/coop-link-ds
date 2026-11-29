@@ -24,6 +24,8 @@
     <string>NSApplication</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Le mode co-op cherche ton partenaire sur le réseau local pour la Salle Union.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>We need microphone access so you can use the emulated DS microphone</string>
     <key>NSCameraUsageDescription</key>
