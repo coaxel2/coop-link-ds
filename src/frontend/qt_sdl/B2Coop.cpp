@@ -1718,6 +1718,12 @@ void dsLinkSetup(NDS* nds)
         memcpy(&nds->MainRAM[(put + 8 + (u32)i * 236) & nds->MainRAMMask], b.theirs[i].data(), 236);
     dsBattleName(nds, putInfo, b.name);
     dsBattleName(nds, putTrainer + 0x14, b.name);
+    // Without a video (Diamond and Pearl), the second player sees the other one with its own
+    // player's class (slot 0, the hero: « Dresseur »), the first one with the class of the
+    // trainer taken over (a Youngster).  The same class on both sides: the player's (TrainerData
+    // +1, the class gives the picture too).
+    if (!l.video && b.role == 0)
+        nds->MainRAM[(putTrainer + 1) & nds->MainRAMMask] = nds->MainRAM[(dto + 0x28 + 1) & nds->MainRAMMask];
 }
 
 // No video (Diamond and Pearl): the battle draws from the game's generator (LCRandom), which the
