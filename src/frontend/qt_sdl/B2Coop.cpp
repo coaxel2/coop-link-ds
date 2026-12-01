@@ -2959,6 +2959,24 @@ bool B2Coop::TradeOpen()
     return gTrade.session.isOpen();
 }
 
+// Called once a frame by the Soul Link (emulator thread, after B2Coop::FrameUpdate): a battle
+// between players and the 3 seconds after it, while the parties are put back.
+bool B2Coop::DuelOn()
+{
+    static int after = 0;
+    if (gBattle.phase != DsBattleState::Off)
+    {
+        after = 180;
+        return true;
+    }
+    if (after > 0)
+    {
+        after--;
+        return true;
+    }
+    return false;
+}
+
 int B2Coop::TradeTake(u8* out, int max)
 {
     std::lock_guard<std::mutex> lk(gTrade.mx);

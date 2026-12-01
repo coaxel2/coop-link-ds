@@ -55,6 +55,9 @@ public:
     // True while a Black 2 / White 2 cart runs: the bridge then carries our
     // presence frames instead of Project PM's mailboxes.
     static bool Active();
+    // A battle between players (COMBATTRE) runs, or ended less than 3 s ago: the Soul Link and
+    // the level cap leave it alone (the parties are put back after it).  Once a frame.
+    static bool DuelOn();
 
     // Bridge glue, emulation thread.  BuildPacket returns the payload size to
     // send now (0 = nothing due this frame).

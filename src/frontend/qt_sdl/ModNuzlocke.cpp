@@ -572,6 +572,7 @@ void ModNuzlocke::FrameUpdate(NDS* nds)
     std::lock_guard<std::mutex> g(gN.lock);
     gN.game.frame++;
     if (!attach(nds)) return;
+    if (B2Coop::DuelOn()) return;   // a battle between players: nothing of it counts (as on the GBA)
     gN.engine.frame(gN.game);
     gN.game.clampCopies();
     if (gN.trace && gN.traceLeft > 0)
