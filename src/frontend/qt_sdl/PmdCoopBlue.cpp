@@ -49,7 +49,16 @@ const int kMaxFoes = 16, kMaxDead = 48;
 const u32 kEntPix = 0xC, kEntInfo = 0x70, kEntDir = 0x6C;   // s32 x,y << 8 ; *info ; u8 dir (0 bas, 2 droite, 4 haut, 6 gauche) VU
 const u32 kInfoSpecies = 2;             // s16 : espèce dans la structure d'info (7 = Carapuce)              (VU)
 // Mode sol (base, village).
-const u32 kGroundX = 0x021295B4;        // s32 : pixels de la carte du héros ; y en +4 (2 px par image à la marche)  (VU)
+const u32 kGroundX = 0x021295B4;        // s32 : DÉFILEMENT de la carte (pas la position du héros) ; y en +4  (VU ; comme Rouge : sur la Place
+                                        // Pokémon le défilement est bloqué et le héros marche sur l'écran)
+// Liste des acteurs du sol (gGroundLives, comme pmd-red ground_lives.c) : pointeur en 0x0210EB7C (VU), entrées de 0x1F0 octets :
+// id s16 +0, genre s16 +2 (-1 = libre ; héros 1 à 3 ; partenaire suiveur 6 à 9), espèce s16 +8, coins de la boîte de collision
+// (s32 << 8) +0x144 et +0x14C ; le centre de la boîte est la position MONDE.  Le héros est l'entrée 0, le partenaire l'entrée 1 ou 2.
+const u32 kGroundLives = 0x0210EB7C;
+const u32 kLiveSize = 0x1F0, kLiveKind = 2, kLiveSpecies = 8, kLiveBox0 = 0x144, kLiveBox1 = 0x14C;
+const int kLiveCount = 0x18;
+// Ancre du sprite (les pieds, 128,108 quand le défilement suit le héros) par rapport au centre de la boîte, moins le défilement.
+const int kGAnchorDx = -1, kGAnchorDy = 0;
 const u32 kGroundMap = 0x02129580;      // u16 : carte du sol, en tête de la structure qui garde la position du héros (x en +0x34)
                                         // VU : 0x3E dans la base, 0xC0 au bout du Petit Bois (mêmes valeurs que Rouge)
 const u32 kHeroSpeciesSave = 0x020E47D2;// u16 : espèce du héros dans l'équipe sauvegardée (07 = Carapuce)   (SUPPOSÉ : un seul jeu)
@@ -72,8 +81,9 @@ struct Pos
     u8 mode = kNone, dun = 0, floor = 0, dir = 0, moving = 0;
     u16 species = 0;
     s32 x = 0, y = 0;                       // pixels de la carte
-    u8 mate = 0;                            // le partenaire (donjon) : mêmes unités
+    u8 mate = 0;                            // le partenaire (donjon, ou au sol quand il suit le héros) : mêmes unités
     s32 mx = 0, my = 0;
+    s32 cx = 0, cy = 0;                     // au sol, local : le défilement de la carte (non envoyé)
 };
 
 // Un ennemi de l'étage : indice d'apparition, espèce, PV ; pour un ennemi tombé, l'expérience qu'il a donnée.
@@ -91,6 +101,16 @@ const u8* ram(u32 addr, u32 n)
 bool r32(u32 addr, u32& v) { const u8* p = ram(addr, 4); if (!p) return false; v = rd32(p); return true; }
 bool r16(u32 addr, u32& v) { const u8* p = ram(addr, 2); if (!p) return false; v = rd16(p); return true; }
 bool r8(u32 addr, u32& v) { const u8* p = ram(addr, 1); if (!p) return false; v = *p; return true; }
+
+// Centre de la boîte de collision d'un acteur du sol, en pixels du monde.
+bool liveCentre(u32 a, s32& x, s32& y)
+{
+    u32 b[4];
+    if (!r32(a + kLiveBox0, b[0]) || !r32(a + kLiveBox0 + 4, b[1]) || !r32(a + kLiveBox1, b[2]) || !r32(a + kLiveBox1 + 4, b[3])) return false;
+    x = (s32)(((s64)(s32)b[0] + (s32)b[2]) >> 9);
+    y = (s32)(((s64)(s32)b[1] + (s32)b[3]) >> 9);
+    return x > -4096 && x < 4096 && y > -4096 && y < 4096 && (s32)b[2] >= (s32)b[0] && (s32)b[3] >= (s32)b[1];
+}
 
 bool inDungeon()
 {
@@ -174,11 +194,19 @@ bool captureHero(Sprite& out, int ancX = kAnchorX, int ancY = kAnchorY)
     }
     if (!gotS) return false;
     const int bx = shadow.x + 8, by = shadow.y - 4;                      // juste au-dessus du centre de l'ombre
-    for (int i = 127; i >= 0 && !gotB; i--)
+    // Le corps : parmi les objets qui couvrent ce point (celui du partenaire peut le couvrir aussi quand ils sont côte à côte, VU sur
+    // la Place Pokémon), celui dont le bas est le plus près de celui du corps du même acteur (ombre.y + 13, VU) et le centre le plus près de celui de l'ombre
+    // (les corps de deux acteurs côte à côte ont le même bas : l'ordre des objets change d'une image à l'autre).
+    int bestD = 1 << 30;
+    for (int i = 127; i >= 0; i--)
     {
         Obj o;
         if (!readObj(i, o) || (o.w == 16 && o.h == 8)) continue;
-        if (bx >= o.x && bx < o.x + o.w && by >= o.y && by < o.y + o.h) { body = o; gotB = true; }
+        if (bx >= o.x && bx < o.x + o.w && by >= o.y && by < o.y + o.h)
+        {
+            const int d = std::abs((o.y + o.h) - (shadow.y + 13)) + std::abs((o.x + o.w / 2) - bx);
+            if (d < bestD) { bestD = d; body = o; gotB = true; }
+        }
     }
     const Obj parts[2] = { shadow, body };
     const int n = gotB ? 2 : 1;
@@ -334,13 +362,33 @@ void readLocal()
     }
     else
     {
-        u32 x = 0, y = 0, sp = 0;
-        if (r32(kGroundX, x) && r32(kGroundX + 4, y) && (s32)x > 0 && (s32)x < 4096 && (s32)y > 0 && (s32)y < 4096)
+        u32 cxu = 0, cyu = 0, sp = 0, map = 0, lives = 0;
+        r32(kGroundX, cxu); r32(kGroundX + 4, cyu); r16(kGroundMap, map); r16(kHeroSpeciesSave, sp);
+        const s32 cx = (s32)cxu, cy = (s32)cyu;
+        s32 hx = 0, hy = 0;
+        bool haveHero = false;
+        if (r32(kGroundLives, lives) && lives >= 0x02000000 && lives + kLiveSize * kLiveCount < 0x02400000)
         {
-            u32 map = 0;
-            r16(kHeroSpeciesSave, sp);
-            r16(kGroundMap, map);
-            p.mode = kGround; p.x = (s32)x; p.y = (s32)y; p.species = (u16)sp;
+            u32 id = 0, kind = 0, spc = 0;
+            if (liveCentre(lives, hx, hy) && r16(lives, id) && id == 0 && r16(lives + kLiveKind, kind) && (s16)kind >= 1 && (s16)kind <= 3 &&
+                r16(lives + kLiveSpecies, spc) && spc)
+            {
+                haveHero = true;
+                for (int k = 1; k <= 2; k++)
+                {
+                    const u32 a = lives + kLiveSize * k;
+                    u32 pid = 0, pk = 0, ps = 0;
+                    s32 px = 0, py = 0;
+                    if (r16(a, pid) && (int)pid == k && r16(a + kLiveKind, pk) && (s16)pk >= 6 && (s16)pk <= 9 && r16(a + kLiveSpecies, ps) && ps &&
+                        liveCentre(a, px, py))
+                    { p.mate = 1; p.mx = px; p.my = py; break; }
+                }
+            }
+        }
+        if (!haveHero && cx > 0 && cx < 4096 && cy > 0 && cy < 4096) { hx = cx + 129; hy = cy + 108; haveHero = true; }   // sans la liste : héros au milieu
+        if (haveHero)
+        {
+            p.mode = kGround; p.x = hx; p.y = hy; p.species = (u16)sp; p.cx = cx; p.cy = cy;
             p.dun = (u8)(map & 0xFF); p.floor = (u8)(map >> 8);         // au sol : la carte, dans les octets du donjon
         }
     }
@@ -493,16 +541,18 @@ void buildDrawList()
             // Même étage du même donjon, ou même carte au sol (les deux octets portent alors l'id de la carte).
             if (R.p.dun != gS.me.dun || R.p.floor != gS.me.floor) continue;
             DrawItem it;
-            it.sx = kAnchorX + (int)(R.dx - gS.me.x);
-            it.sy = kAnchorY + (int)(R.dy - gS.me.y);
+            // Donjon : la caméra est sur mon héros (128,108).  Sol : défilement de la carte, qui ne suit pas toujours le héros.
+            const bool gr = gS.me.mode == kGround;
+            it.sx = gr ? (int)(R.dx - gS.me.cx) + kGAnchorDx : kAnchorX + (int)(R.dx - gS.me.x);
+            it.sy = gr ? (int)(R.dy - gS.me.cy) + kGAnchorDy : kAnchorY + (int)(R.dy - gS.me.y);
             it.spr = std::make_shared<Sprite>(R.spr);
             snprintf(it.name, sizeof(it.name), "%s", R.name);
             list.push_back(it);
-            if (R.p.mode == kDungeon && R.p.mate && R.matePlaced && !R.mateSpr.empty())
+            if (R.p.mate && R.matePlaced && !R.mateSpr.empty())
             {
                 DrawItem m;
-                m.sx = kAnchorX + (int)(R.mdx - gS.me.x);
-                m.sy = kAnchorY + (int)(R.mdy - gS.me.y);
+                m.sx = gr ? (int)(R.mdx - gS.me.cx) + kGAnchorDx : kAnchorX + (int)(R.mdx - gS.me.x);
+                m.sy = gr ? (int)(R.mdy - gS.me.cy) + kGAnchorDy : kAnchorY + (int)(R.mdy - gS.me.y);
                 m.spr = std::make_shared<Sprite>(R.mateSpr);
                 m.name[0] = 0;
                 list.push_back(m);
@@ -633,9 +683,20 @@ void PmdCoopBlue::FrameUpdate(NDS* nds)
     if (gS.me.mode == kDungeon) r32(kPreseedState, gS.dbgSeed);
     followFoes();
     applyRemoteFoes();
-    if (gS.me.mode != kNone) { Sprite s; if (captureHero(s)) gS.mySpr = std::move(s); }
-    if (gS.me.mode == kDungeon && gS.me.mate)
-    { Sprite s; if (captureHero(s, kAnchorX + gS.me.mx - gS.me.x, kAnchorY + gS.me.my - gS.me.y)) gS.myMateSpr = std::move(s); }
+    // Capture là où les positions mettent les acteurs à l'écran : donjon, sur mon héros (128,108) ; sol, monde moins le défilement.
+    if (gS.me.mode != kNone)
+    {
+        int ax = kAnchorX, ay = kAnchorY;
+        if (gS.me.mode == kGround) { ax = gS.me.x - gS.me.cx + kGAnchorDx; ay = gS.me.y - gS.me.cy + kGAnchorDy; }
+        Sprite s; if (captureHero(s, ax, ay)) gS.mySpr = std::move(s);
+    }
+    if (gS.me.mate)
+    {
+        int ax, ay;
+        if (gS.me.mode == kGround) { ax = gS.me.mx - gS.me.cx + kGAnchorDx; ay = gS.me.my - gS.me.cy + kGAnchorDy; }
+        else { ax = kAnchorX + gS.me.mx - gS.me.x; ay = kAnchorY + gS.me.my - gS.me.y; }
+        Sprite s; if (captureHero(s, ax, ay)) gS.myMateSpr = std::move(s);
+    }
     tickRemotes();
     buildDrawList();
 }
@@ -771,8 +832,31 @@ void PmdCoopBlue::Draw(u32* top, u32* bottom)
 
 void PmdCoopBlue::DebugString(char* out, int max)
 {
-    snprintf(out, max, "pmd act=%d mode=%d dun=%d etage=%d x=%d y=%d dir=%d esp=%d marche=%d role=%d peers=%d seed(host=%X lab=%X patche=%d etat=%X) draws=%d libre=%d mate=%d,%d,%d foes=%d dead=%d kos=%u xp=%u hpsync=%u",
+    const bool bA = gNds && (gNds->PowerControl9 & 0x8000) == 0;
+    const GPU2D* g2 = gNds ? (bA ? &gNds->GPU.GPU2D_A : &gNds->GPU.GPU2D_B) : nullptr;
+    char bg[96] = "";
+    if (g2) snprintf(bg, sizeof(bg), " bgx=%d,%d,%d,%d bgy=%d,%d,%d,%d", g2->BGXPos[0], g2->BGXPos[1], g2->BGXPos[2], g2->BGXPos[3], g2->BGYPos[0], g2->BGYPos[1], g2->BGYPos[2], g2->BGYPos[3]);
+    snprintf(out, max, "pmd act=%d mode=%d dun=%d etage=%d x=%d y=%d dir=%d esp=%d marche=%d role=%d peers=%d seed(host=%X lab=%X patche=%d etat=%X) draws=%d libre=%d mate=%d,%d,%d cam=%d,%d foes=%d dead=%d kos=%u xp=%u hpsync=%u",
              gS.active ? 1 : 0, gS.me.mode, gS.me.dun, gS.me.floor, gS.me.x, gS.me.y, gS.me.dir, gS.me.species, gS.me.moving,
              gS.myRole, gS.peers, gS.hostSeed, gS.labSeed, gS.patched ? 1 : 0, gS.dbgSeed, gDbgDraw, gDbgFree,
-             gS.me.mate, gS.me.mx, gS.me.my, (int)gS.foes.size(), (int)gS.dead.size(), gS.sharedKos, gS.sharedExp, gS.hpSyncs);
+             gS.me.mate, gS.me.mx, gS.me.my, gS.me.cx, gS.me.cy, (int)gS.foes.size(), (int)gS.dead.size(), gS.sharedKos, gS.sharedExp, gS.hpSyncs);
+    const size_t l = strlen(out);
+    if (l + 1 < (size_t)max) snprintf(out + l, max - l, "%s spr=%dx%d,%d,%d mspr=%dx%d,%d,%d npx=%d,%d", bg, gS.mySpr.w, gS.mySpr.h, gS.mySpr.ox, gS.mySpr.oy, gS.myMateSpr.w, gS.myMateSpr.h, gS.myMateSpr.ox, gS.myMateSpr.oy,
+                 (int)std::count_if(gS.mySpr.idx.begin(), gS.mySpr.idx.end(), [](u8 v) { return v != 0; }), (int)std::count_if(gS.myMateSpr.idx.begin(), gS.myMateSpr.idx.end(), [](u8 v) { return v != 0; }));
+    for (int r = 0; r <= 8; r++)
+    {
+        const Remote& R = gS.remotes[r];
+        if (!R.active) continue;
+        const size_t k = strlen(out);
+        if (k + 120 < (size_t)max)
+            snprintf(out + k, max - k, " ami%d=%s,%d,%d,%d,mate%d,%d,%d,spr%dx%d,%d,%d,mspr%dx%d,%d,%d,mp%d", r, R.name, R.p.mode, R.p.x, R.p.y, R.p.mate, R.p.mx, R.p.my,
+                     R.spr.w, R.spr.h, R.spr.ox, R.spr.oy, R.mateSpr.w, R.mateSpr.h, R.mateSpr.ox, R.mateSpr.oy, R.matePlaced);
+    }
+    if (g2 && gNds) for (int i = 0; i < 128; i++)
+    {
+        Obj o;
+        if (!readObj(i, o) || o.y <= -60 || o.x <= -60) continue;
+        const size_t k = strlen(out);
+        if (k + 40 < (size_t)max) snprintf(out + k, max - k, " o%d=%d,%d,%dx%d", i, o.x, o.y, o.w, o.h);
+    }
 }
