@@ -1,7 +1,7 @@
 [Desktop Entry]
-Name=melonDS
+Name=Coop Link DS
 GenericName=Nintendo DS Emulator
-Comment=A fast and accurate Nintendo DS emulator.
+Comment=Nintendo DS emulator for Coop Link
 Exec=melonDS %f
 Type=Application
 Categories=Game;Emulator;

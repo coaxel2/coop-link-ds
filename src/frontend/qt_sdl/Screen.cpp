@@ -107,10 +107,7 @@ ScreenPanel::ScreenPanel(QWidget* parent) : QWidget(parent)
     splashText[1].rendered = false;
     splashText[1].rainbowstart = -1;
 
-    std::string url = MELONDS_URL;
-    int urlpos = url.find("://");
-    urlpos = (urlpos == std::string::npos) ? 0 : urlpos+3;
-    strncpy(splashText[2].text, url.c_str() + urlpos, 256);
+    strncpy(splashText[2].text, "Coop Link DS", 256);  // not the original project's address
     splashText[2].id = 0x80000002;
     splashText[2].color = 0;
     splashText[2].rendered = false;

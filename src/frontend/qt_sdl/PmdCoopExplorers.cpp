@@ -53,6 +53,13 @@ struct Game
     u32 actorStride, actorDir, actorMin, actorMax;  // ground live_actor
     u32 monDir;                                     // struct monster: direction of the action
     u32 mdStride;                                   // BALANCE/monster.md entry size
+    // Shared enemies (dungeon): where struct dungeon keeps its 20 monster slot pointers (4 team, 16 others), the
+    // grid of tile pointers (56 x 32) and, in a monster.md entry, the base experience yield.
+    u32 slotPtrs, tileGrid;
+    u32 monHp, monExp;              // struct monster: current HP (s16), total experience (s32)
+    // Experience waiting for the game's end of action pass (AddExp only adds there; the pass then adds it to the
+    // total and runs LevelUp, with its messages, stats and moves), and the struct dungeon byte that asks for it.
+    u32 monExpPending, offExpFlag;
 };
 
 const Game kGames[] = {
@@ -61,25 +68,34 @@ const Game kGames[] = {
       0x02354138, 0x0235415C, 0x748, 0x749, 0x79C, 0x021B9824, 0x0210D58C,
       0x02325834, 0x022ABA20, 0x022AC720,
       0x022EB330, 0xE59F203C, 0xE3A01801,
-      0x250, 0x15A, 0x15C, 0x164, 0x4C, 68 },
+      0x250, 0x15A, 0x15C, 0x164, 0x4C, 68,
+      0x12B28, 0xD2E4, 0x10, 0x20, 0x214, 0xF },
     { "YFTP", "Explorateurs du Temps (EU)", true,
       0x020A59F0, 6, 7,
       0x023530BC, 0x023530E0, 0x740, 0x741, 0x778, 0x021ACC64, 0x0210C0BC,
       0x0233636C, 0x0210C07A, 0x022B09E8,
       0x022E7678, 0xE59F203C, 0xE3A01801,
-      0x234, 0x14A, 0x14C, 0x154, 0x48, 76 },
+      0x234, 0x14A, 0x14C, 0x154, 0x48, 76,
+      0x12894, 0xD06C, 0xE, 0x1C, 0x200, 0xD },
     { "YFYP", "Explorateurs de l'Ombre (EU)", true,
       0x020A5950, 6, 7,
       0x02352FFC, 0x02353020, 0x740, 0x741, 0x778, 0x021ACBA4, 0x0210BFFC,
       0x023362AC, 0x0210BFBA, 0x022B0928,
       0x022E75B8, 0xE59F203C, 0xE3A01801,
-      0x234, 0x14A, 0x14C, 0x154, 0x48, 76 },
+      0x234, 0x14A, 0x14C, 0x154, 0x48, 76,
+      0x12894, 0xD06C, 0xE, 0x1C, 0x200, 0xD },
 };
 
 // Layout shared by the three games.
 const u32 kActorEnabled = 4;
 const u32 kEntPix = 0xC, kEntInfo = 0xB4;
 const u32 kMonId = 2;
+// struct entity: spawn_genid (unique per spawned monster on a floor, the same order for everybody on the same plan);
+// struct monster: is_not_team_member, level, hp, exp; struct tile: the monster standing on it.
+const u32 kEntGenId = 0x26, kEntVisible = 0x20;
+const u32 kMonNotTeam = 6, kMonLevel = 0xA;
+const u32 kTileMonster = 0xC;
+const int kMaxEnemies = 16, kMaxDead = 48;
 const u32 kStubWords = 17;
 
 u32 rd32(const u8* p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((u32)p[3] << 24); }
@@ -297,7 +313,15 @@ struct Pos
     s32 x = 0, y = 0;           // 1/256 pixel, map pixels
     u8 dir = 0;                 // 0 down, 2 right, 4 up, 6 left (odd: diagonals)
     bool moving = false;
+    // The partner (the first other team member), same units.
+    bool mate = false, mateMoving = false;
+    u16 mateSpecies = 0;
+    s32 mx = 0, my = 0;
+    u8 mateDir = 0;
 };
+
+// An enemy on the floor, as one player's game has it.
+struct Foe { u16 gen = 0, species = 0; s16 hp = 0; u16 exp = 0; };
 
 struct Remote
 {
@@ -306,12 +330,18 @@ struct Remote
     u32 lastRxMs = 0;
     Pos p;                      // last received
     float dx = 0, dy = 0;       // displayed position (1/256 px)
-    bool placed = false;
-    u32 anim = 0;               // walk animation clock
+    float mdx = 0, mdy = 0;     // the partner's
+    bool placed = false, matePlaced = false;
+    u32 anim = 0, mateAnim = 0; // walk animation clocks
     bool ghost = false;
+    // Its floor: the enemies alive and those it has seen fall (dungeon only).
+    std::vector<Foe> foes, dead;
 };
 
 struct DrawItem { int sx, sy; std::shared_ptr<Bitmap> bm; char name[24]; };
+
+// Our own floor's enemies, followed frame after frame.
+struct LocalFoe { u16 gen, species; s16 hp; u32 ent, mon; u32 stillSince; s32 x, y; s16 lastHp; };
 
 struct Cache
 {
@@ -331,7 +361,18 @@ struct State
     Pos me;
     u32 lastMoveFrame = 0;
     Pos prevMe;
+    u32 mateLastMove = 0;
+    Pos prevMate;
     Remote remotes[9];
+    // Shared enemies: the floor we follow (scene, 0 = none), its enemies, the ones fallen here (by our hand or
+    // because another player beat them), and the experience given for the latter.
+    u16 foeScene = 0;
+    std::vector<LocalFoe> foes;
+    std::vector<Foe> dead;
+    struct Pending { Foe f; u32 frame; bool hasExp; };
+    std::vector<Pending> pending;   // fallen here, waiting for the experience our leader gets for them
+    u32 leaderMon = 0, leaderExp = 0;
+    u32 sharedKos = 0, sharedExp = 0, hpSyncs = 0;
     std::deque<std::string> messages;
     Cache cache;
     u32 lastRxMs = 0;
@@ -352,6 +393,7 @@ State gS;
 std::mutex gDrawMx;
 std::vector<DrawItem> gDraw;
 const u32 kTimeoutMs = 8000;
+const int kLogTop = 128;        // the dungeon's message log covers the bottom screen from y = 130 (VU, Sky)
 
 u32 now() { return SDL_GetTicks(); }
 void say(const std::string& s) { gS.messages.push_back(s); }
@@ -454,6 +496,16 @@ void readLocal()
                 p.mode = kGround; p.species = (u16)sp; p.scene = (u16)map;
                 p.x = (mn[0] + mx[0]) / 2; p.y = (mn[1] + mx[1]) / 2;
                 p.dir = a[g.actorDir] & 7;
+                // The partner follows the hero as the second live actor (VU, Sky: kind 13, species at +0xA).
+                const u8* f = ram(nds, actors + g.actorStride, g.actorStride);
+                if (f && f[kActorEnabled] && (s16)rd16(f + 2) > 1 && rd16(f + 0xA) && rd16(f + 0xA) < 1155)
+                {
+                    s32 fn[2] = { (s32)rd32(f + g.actorMin), (s32)rd32(f + g.actorMin + 4) };
+                    s32 fx[2] = { (s32)rd32(f + g.actorMax), (s32)rd32(f + g.actorMax + 4) };
+                    p.mate = true; p.mateSpecies = rd16(f + 0xA);
+                    p.mx = (fn[0] + fx[0]) / 2; p.my = (fn[1] + fx[1]) / 2;
+                    p.mateDir = f[g.actorDir] & 7;
+                }
             }
         }
     }
@@ -472,14 +524,203 @@ void readLocal()
                 p.scene = (u16)(id | (floor << 8));
                 p.x = (s32)rd32(e + kEntPix); p.y = (s32)rd32(e + kEntPix + 4);
                 p.dir = m[g.monDir] & 7;
+                // The partner: the first other team member standing on the floor.
+                for (int k = 0; k < 4 && g.slotPtrs; k++)
+                {
+                    u32 pe = 0;
+                    if (!r32(nds, dun + g.slotPtrs + 4 * k, pe) || pe == leader) continue;
+                    const u8* q = ram(nds, pe, 0xB8);
+                    const u8* qm = q ? ram(nds, rd32(q + kEntInfo), 0x60) : nullptr;
+                    if (!q || !qm || rd32(q) != 1 || qm[kMonNotTeam]) continue;
+                    p.mate = true; p.mateSpecies = rd16(qm + kMonId);
+                    p.mx = (s32)rd32(q + kEntPix); p.my = (s32)rd32(q + kEntPix + 4);
+                    p.mateDir = qm[g.monDir] & 7;
+                    break;
+                }
             }
         }
     }
     if (p.mode != kNone && p.mode == gS.prevMe.mode && p.scene == gS.prevMe.scene && (p.x != gS.prevMe.x || p.y != gS.prevMe.y))
         gS.lastMoveFrame = gS.frame;
     p.moving = gS.frame - gS.lastMoveFrame < 6;
+    if (p.mate && gS.prevMe.mate && (p.mx != gS.prevMe.mx || p.my != gS.prevMe.my)) gS.mateLastMove = gS.frame;
+    p.mateMoving = p.mate && gS.frame - gS.mateLastMove < 6;
     gS.prevMe = p;
     gS.me = p;
+}
+
+// ---------------------------------------------------------------------------
+// Shared enemies.  Players on the same floor have the same plan and the same first enemies (the same RNG), each
+// with the same spawn_genid.  Each game keeps its own turns: only the enemies' state travels.  When an enemy falls
+// for one player (his leader, his partner, anything), it is taken off the floor for the others too, and their team
+// gets the experience it gives; a hit lowers its HP everywhere (the lowest HP wins).
+// ---------------------------------------------------------------------------
+u32 monsterSlot(u32 dun, int k)
+{
+    u32 e = 0;
+    return (gS.game->slotPtrs && r32(gS.nds, dun + gS.game->slotPtrs + 4 * k, e)) ? e : 0;
+}
+
+bool inDead(u16 gen, u16 species)
+{
+    for (const Foe& f : gS.dead) if (f.gen == gen && f.species == species) return true;
+    return false;
+}
+
+void addDead(const Foe& f)
+{
+    if (inDead(f.gen, f.species)) return;
+    if ((int)gS.dead.size() >= kMaxDead) gS.dead.erase(gS.dead.begin());
+    gS.dead.push_back(f);
+}
+
+u32 leaderMonster()
+{
+    u32 leader = 0;
+    const u8* e = r32(gS.nds, gS.game->leaderPtr, leader) && leader ? ram(gS.nds, leader, 0xB8) : nullptr;
+    return (e && rd32(e) == 1) ? rd32(e + kEntInfo) : 0;
+}
+
+// The experience our leader gets for an enemy that fell here (the game gives it a moment after the K.O.) is what
+// the others' teams get for it: it goes with the K.O., which waits for it (6 s at most).
+void settleFallen()
+{
+    const u32 mon = leaderMonster();
+    u32 xp = 0, pend = 0;
+    const bool ok = mon && r32(gS.nds, mon + gS.game->monExp, xp) && r32(gS.nds, mon + gS.game->monExpPending, pend);
+    xp += pend;     // the game's K.O.s first land in the pending experience
+    if (ok && mon == gS.leaderMon && xp > gS.leaderExp)
+    {
+        for (auto& p : gS.pending)
+            if (!p.hasExp) { p.f.exp = (u16)std::min<u32>(xp - gS.leaderExp, 0xFFFF); p.hasExp = true; break; }
+    }
+    gS.leaderMon = ok ? mon : 0;
+    gS.leaderExp = ok ? xp : 0;
+    for (size_t i = 0; i < gS.pending.size();)
+        if (gS.pending[i].hasExp || gS.frame - gS.pending[i].frame > 360) { addDead(gS.pending[i].f); gS.pending.erase(gS.pending.begin() + i); }
+        else i++;
+}
+
+// The enemies of our floor, as they are now; those gone since the last frame have fallen.
+void followFoes()
+{
+    const Game& g = *gS.game;
+    NDS* nds = gS.nds;
+    u32 dun = 0;
+    if (gS.me.mode != kDungeon || !g.slotPtrs || !r32(nds, g.dungeonPtr, dun) || !dun)
+    {
+        if (gS.me.mode != kNone) { gS.foeScene = 0; gS.foes.clear(); gS.dead.clear(); gS.pending.clear(); }
+        return;
+    }
+    if (gS.foeScene != gS.me.scene) { gS.foeScene = gS.me.scene; gS.foes.clear(); gS.dead.clear(); gS.pending.clear(); }
+    std::vector<LocalFoe> now;
+    for (int k = 4; k < 20; k++)
+    {
+        const u32 e = monsterSlot(dun, k);
+        const u8* ep = e ? ram(nds, e, 0xB8) : nullptr;
+        if (!ep || rd32(ep) != 1) continue;
+        const u32 mon = rd32(ep + kEntInfo);
+        const u8* m = ram(nds, mon, 0x60);
+        if (!m || !m[kMonNotTeam]) continue;
+        LocalFoe f;
+        f.gen = rd16(ep + kEntGenId); f.species = rd16(m + kMonId); f.hp = (s16)rd16(m + gS.game->monHp);
+        f.ent = e; f.mon = mon; f.x = (s32)rd32(ep + kEntPix); f.y = (s32)rd32(ep + kEntPix + 4);
+        f.stillSince = gS.frame; f.lastHp = f.hp;
+        for (const LocalFoe& o : gS.foes)
+            if (o.gen == f.gen && o.species == f.species)
+            {
+                f.stillSince = (o.x == f.x && o.y == f.y && o.hp == f.hp) ? o.stillSince : gS.frame;
+                break;
+            }
+        now.push_back(f);
+    }
+    for (const LocalFoe& o : gS.foes)
+    {
+        if (o.species == 0xFFFF) continue;      // taken off by knockOut: already in the fallen list
+        bool still = false;
+        for (const LocalFoe& f : now) if (f.gen == o.gen && f.species == o.species) { still = true; break; }
+        if (!still && !inDead(o.gen, o.species))
+        {
+            State::Pending p;
+            p.f.gen = o.gen; p.f.species = o.species; p.frame = gS.frame; p.hasExp = false;
+            gS.pending.push_back(p);
+        }
+    }
+    gS.foes.swap(now);
+    settleFallen();
+}
+
+// Takes an enemy off our floor (the others beat it): the game's own way of freeing an entity is its type going
+// back to 0; the tile under it forgets it.  Then our team gets its experience.
+void knockOut(const LocalFoe& f, u32 xp)
+{
+    const Game& g = *gS.game;
+    NDS* nds = gS.nds;
+    u32 dun = 0;
+    r32(nds, g.dungeonPtr, dun);
+    const u8* ep = ram(nds, f.ent, 0xB8);
+    if (!dun || !ep) return;
+    const int tx = (s16)rd16(ep + 4), ty = (s16)rd16(ep + 6);
+    if (tx >= 0 && tx < 56 && ty >= 0 && ty < 32)
+    {
+        u32 tile = 0, onIt = 0;
+        if (r32(nds, dun + g.tileGrid + (ty * 56 + tx) * 4, tile) && r32(nds, tile + kTileMonster, onIt) && onIt == f.ent)
+            nds->ARM9Write32(tile + kTileMonster, 0);
+    }
+    nds->ARM9Write16(f.mon + gS.game->monHp, 0);
+    nds->ARM9Write8(f.ent + kEntVisible, 0);
+    nds->ARM9Write32(f.ent, 0);
+    for (int k = 0; k < 4 && xp; k++)
+    {
+        const u32 e = monsterSlot(dun, k);
+        const u8* q = e ? ram(nds, e, 0xB8) : nullptr;
+        if (!q || rd32(q) != 1) continue;
+        const u32 mon = rd32(q + kEntInfo);
+        const u8* m = ram(nds, mon, 0x60);
+        if (!m || m[kMonNotTeam]) continue;
+        if (m[kMonLevel] >= 100) continue;
+        // As AddExp does: the game's next end of action pass adds it and plays the level up.
+        u32 pend = 0;
+        r32(nds, mon + g.monExpPending, pend);
+        nds->ARM9Write32(mon + g.monExpPending, pend + xp);
+        nds->ARM9Write8(dun + g.offExpFlag, 1);
+        if (mon == gS.leaderMon) gS.leaderExp += xp;        // not a K.O. of ours
+    }
+    gS.sharedKos++;
+    gS.sharedExp += xp;
+}
+
+// What the others' floors say about ours.  Only for enemies that have been still for a moment (not in the middle of
+// a move or an attack of our game): the change waits for the next quiet frame.
+void applyRemoteFoes()
+{
+    if (gS.me.mode != kDungeon || !gS.foeScene) return;
+    for (int r = 1; r <= 8; r++)
+    {
+        const Remote& R = gS.remotes[r];
+        if (!R.active || R.p.mode != kDungeon || R.p.scene != gS.me.scene) continue;
+        for (LocalFoe& f : gS.foes)
+        {
+            if (gS.frame - f.stillSince < 10) continue;
+            const Foe* gone = nullptr;
+            for (const Foe& d : R.dead) if (d.gen == f.gen && d.species == f.species) { gone = &d; break; }
+            if (gone)
+            {
+                Foe d = *gone;
+                addDead(d);                 // passed on with the experience it gives
+                knockOut(f, d.exp);
+                f.species = 0xFFFF;         // handled: followFoes forgets it next frame
+                continue;
+            }
+            for (const Foe& o : R.foes)
+                if (o.gen == f.gen && o.species == f.species && o.hp > 0 && o.hp < f.hp)
+                {
+                    gS.nds->ARM9Write16(f.mon + gS.game->monHp, (u16)o.hp);
+                    f.hp = o.hp;
+                    gS.hpSyncs++;
+                }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -558,8 +799,18 @@ void buildDrawList()
             it.bm = spriteFor(R.p.species, 0, R.p.dir & 7, R.p.moving ? R.anim / 6 : 0);
             snprintf(it.name, sizeof(it.name), "%s", R.name);
             if (it.bm) items.push_back(it);
+            if (R.p.mate && R.matePlaced)
+            {
+                DrawItem m;
+                m.sx = (int)(R.mdx / 256.f) - cx;
+                m.sy = (int)(R.mdy / 256.f) - cy;
+                m.bm = spriteFor(R.p.mateSpecies, 0, R.p.mateDir & 7, R.p.mateMoving ? R.mateAnim / 6 : 0);
+                m.name[0] = 0;
+                if (m.bm) items.push_back(m);
+            }
         }
     }
+    std::sort(items.begin(), items.end(), [](const DrawItem& a, const DrawItem& b) { return a.sy < b.sy; });
     std::lock_guard<std::mutex> lk(gDrawMx);
     gDraw.swap(items);
 }
@@ -676,6 +927,8 @@ void PmdCoopExplorers::FrameUpdate(NDS* nds)
     else if (gS.peers == 0 && !gS.labSeed) gS.hostSeed = 0;
     if (gS.me.mode != kNone) gS.prevMode = gS.me.mode;
     updatePatch();
+    followFoes();
+    applyRemoteFoes();
     if (gS.me.mode == kDungeon)
     {
         u32 dun = 0, seed = 0;
@@ -702,20 +955,33 @@ void PmdCoopExplorers::FrameUpdate(NDS* nds)
         if (fabsf(ex) > 200 * 256 || fabsf(ey) > 200 * 256) { R.dx = (float)R.p.x; R.dy = (float)R.p.y; }
         else { R.dx += ex * 0.25f; R.dy += ey * 0.25f; }
         if (R.p.moving) R.anim++; else R.anim = 0;
+        if (R.p.mate)
+        {
+            if (!R.matePlaced) { R.mdx = (float)R.p.mx; R.mdy = (float)R.p.my; R.matePlaced = true; }
+            float mx = R.p.mx - R.mdx, my = R.p.my - R.mdy;
+            if (fabsf(mx) > 200 * 256 || fabsf(my) > 200 * 256) { R.mdx = (float)R.p.mx; R.mdy = (float)R.p.my; }
+            else { R.mdx += mx * 0.25f; R.mdy += my * 0.25f; }
+            if (R.p.mateMoving) R.mateAnim++; else R.mateAnim = 0;
+        }
+        else R.matePlaced = false;
     }
     buildDrawList();
 }
 
+// Wire, version 2: [0] 2, [1] game, [2] mode, [3] dir | moving << 3, [4] species, [6] scene, [8] x, [12] y, [16] time,
+// [20] host seed (host only), [24] seq, [26] partner flags (1 there, 2 moving, dir << 2), [27] 0, [28] its species,
+// [30] its x, [34] its y, [38] number of enemies alive, [39] number fallen, then (gen, species, hp) for each enemy
+// alive and (gen, species, experience it gave) for each fallen one, u16 each.
 int PmdCoopExplorers::BuildPacket(u8* out, int max)
 {
-    if (!gS.active || !gS.game->ready || max < 32) return 0;
+    if (!gS.active || !gS.game->ready || max < 40 + kMaxEnemies * 6 + kMaxDead * 6) return 0;
     const Pos& p = gS.me;
     const u32 since = gS.frame - gS.lastSendFrame;
     const bool alone = now() - gS.lastRxMs > 5000;
-    const bool due = alone ? since >= 120 : (p.moving ? since >= 2 : since >= 20);
+    const bool due = alone ? since >= 120 : ((p.moving || p.mateMoving) ? since >= 2 : since >= 20);
     if (!due) return 0;
     gS.lastSendFrame = gS.frame;
-    out[0] = 1;                                 // payload version
+    out[0] = 2;                                 // payload version
     out[1] = (u8)(gS.game - kGames);            // which game: another game's player is not drawn
     out[2] = p.mode;
     out[3] = (u8)(p.dir | (p.moving ? 8 : 0));
@@ -726,20 +992,47 @@ int PmdCoopExplorers::BuildPacket(u8* out, int max)
     wr32(out + 16, now());
     wr32(out + 20, gS.myRole == 1 ? gS.hostSeed : 0);
     wr16(out + 24, (u16)++gS.seq);
-    return 26;
+    out[26] = (u8)((p.mate ? 1 : 0) | (p.mateMoving ? 2 : 0) | ((p.mateDir & 7) << 2));
+    out[27] = 0;
+    wr16(out + 28, p.mateSpecies);
+    wr32(out + 30, (u32)p.mx);
+    wr32(out + 34, (u32)p.my);
+    int n = 40, alive = 0, fallen = 0;
+    if (p.mode == kDungeon && gS.foeScene == p.scene)
+    {
+        for (const LocalFoe& f : gS.foes)
+        {
+            if (alive >= kMaxEnemies || f.species == 0xFFFF) continue;
+            wr16(out + n, f.gen); wr16(out + n + 2, f.species); wr16(out + n + 4, (u16)f.hp);
+            n += 6; alive++;
+        }
+        for (const Foe& f : gS.dead)
+        {
+            if (fallen >= kMaxDead) break;
+            wr16(out + n, f.gen); wr16(out + n + 2, f.species); wr16(out + n + 4, f.exp);
+            n += 6; fallen++;
+        }
+    }
+    out[38] = (u8)alive;
+    out[39] = (u8)fallen;
+    return n;
 }
 
 void PmdCoopExplorers::OnPacket(int role, const u8* data, int len, const char* name)
 {
-    if (!gS.active || !gS.game->ready || role < 1 || role > 8 || len < 26 || data[0] != 1) return;
+    if (!gS.active || !gS.game->ready || role < 1 || role > 8 || len < 40 || data[0] != 2) return;
     if (data[1] != (u8)(gS.game - kGames)) return;
     Pos p;
     p.mode = data[2]; p.dir = data[3] & 7; p.moving = (data[3] & 8) != 0;
     p.species = rd16(data + 4); p.scene = rd16(data + 6);
     p.x = (s32)rd32(data + 8); p.y = (s32)rd32(data + 12);
-    if (p.mode > kDungeon || p.species > 1154) return;
+    p.mate = (data[26] & 1) != 0; p.mateMoving = (data[26] & 2) != 0; p.mateDir = (data[26] >> 2) & 7;
+    p.mateSpecies = rd16(data + 28); p.mx = (s32)rd32(data + 30); p.my = (s32)rd32(data + 34);
+    if (p.mode > kDungeon || p.species > 1154 || p.mateSpecies > 1154) return;
     const s32 lim = 0x7FFFFFFF / 2;
-    if (p.x < -lim || p.x > lim || p.y < -lim || p.y > lim) return;
+    if (p.x < -lim || p.x > lim || p.y < -lim || p.y > lim || p.mx < -lim || p.mx > lim || p.my < -lim || p.my > lim) return;
+    const int alive = data[38], fallen = data[39];
+    if (alive > kMaxEnemies || fallen > kMaxDead || len < 40 + alive * 6 + fallen * 6) return;
     gS.lastRxMs = now();
     // The host's seed (role 1 only), the only thing that decides the floors.
     if (role == 1 && gS.myRole != 1)
@@ -758,6 +1051,11 @@ void PmdCoopExplorers::OnPacket(int role, const u8* data, int len, const char* n
     else if (name && name[0] && strcmp(R.name, name)) snprintf(R.name, sizeof(R.name), "%s", name);
     R.lastRxMs = now();
     R.p = p;
+    R.foes.clear();
+    R.dead.clear();
+    int n = 40;
+    for (int i = 0; i < alive; i++, n += 6) { Foe f; f.gen = rd16(data + n); f.species = rd16(data + n + 2); f.hp = (s16)rd16(data + n + 4); R.foes.push_back(f); }
+    for (int i = 0; i < fallen; i++, n += 6) { Foe f; f.gen = rd16(data + n); f.species = rd16(data + n + 2); f.exp = rd16(data + n + 4); R.dead.push_back(f); }
 }
 
 bool PmdCoopExplorers::TakeMessage(char* out, int max)
@@ -798,18 +1096,21 @@ void PmdCoopExplorers::Draw(u32* top, u32* bottom)
             const u32 c = bottom[y * 256 + x];
             if (((c >> 16) & 255) < 25 && ((c >> 8) & 255) < 25 && (c & 255) < 25) botDark++;
         }
-    const bool free = !seen || (topPanel > 6000 && botPanel < 300 && botDark < 700);
+    // With only the message log open (it shows after nearly every blow), the others stay drawn above it.
+    const bool walking = topPanel > 6000 && botPanel < 300;
+    const bool free = !seen || (walking && botDark < 700);
+    const int clipY = free ? 192 : (walking ? kLogTop : 0);
     std::lock_guard<std::mutex> lk(gDrawMx);
     gS.dbgDraw = (int)gDraw.size();
-    gS.dbgFree = free ? 1 : 0;
-    if (!free) return;
+    gS.dbgFree = free ? 1 : (clipY ? 2 : 0);
+    if (!clipY) return;
     for (const DrawItem& it : gDraw)
     {
         const int x0 = it.sx - kAnchorX, y0 = it.sy - kAnchorY;
         for (int y = 0; y < kSprH; y++)
         {
             const int py = y0 + y;
-            if (py < 0 || py >= 192) continue;
+            if (py < 0 || py >= clipY) continue;
             for (int x = 0; x < kSprW; x++)
             {
                 const int px = x0 + x;
@@ -818,15 +1119,16 @@ void PmdCoopExplorers::Draw(u32* top, u32* bottom)
                 bottom[py * 256 + px] = c;
             }
         }
-        nameTag(bottom, it.sx, it.sy - 30, it.name);
+        if (it.sy - 30 + 6 < clipY) nameTag(bottom, it.sx, it.sy - 30, it.name);
     }
 }
 
 void PmdCoopExplorers::DebugString(char* out, int max)
 {
     const Pos& m = gS.me;
-    snprintf(out, max, "pmd act=%d game=%s mode=%d sp=%d scene=%04X x=%d y=%d dir=%d mv=%d role=%d peers=%d seed=%08X patch=%d floorSeed=%08X exp=%08X draws=%d free=%d remotes=%d",
+    snprintf(out, max, "pmd act=%d game=%s mode=%d sp=%d scene=%04X x=%d y=%d dir=%d mv=%d role=%d peers=%d seed=%08X patch=%d floorSeed=%08X exp=%08X draws=%d free=%d remotes=%d mate=%d,%d,%d foes=%d dead=%d kos=%u xp=%u hpsync=%u",
         gS.active ? 1 : 0, gS.game ? gS.game->code : "-", m.mode, m.species, m.scene, m.x >> 8, m.y >> 8, m.dir, m.moving ? 1 : 0,
         gS.myRole, gS.peers, gS.hostSeed ? gS.hostSeed : gS.labSeed, gS.patchState, gS.dbgSeed, gS.dbgExpected, gS.dbgDraw, gS.dbgFree,
-        (int)std::count_if(std::begin(gS.remotes), std::end(gS.remotes), [](const Remote& r) { return r.active; }));
+        (int)std::count_if(std::begin(gS.remotes), std::end(gS.remotes), [](const Remote& r) { return r.active; }),
+        m.mate ? m.mateSpecies : 0, m.mx >> 8, m.my >> 8, (int)gS.foes.size(), (int)gS.dead.size(), gS.sharedKos, gS.sharedExp, gS.hpSyncs);
 }

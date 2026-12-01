@@ -14,7 +14,7 @@ FILETYPE VFT_APP
 	{
 		BLOCK "040904E4"
 		{
-			VALUE "CompanyName", "Melon Factory of Kuribo64"
+			VALUE "CompanyName", "Coop Link"
 			VALUE "FileVersion", "${melonDS_VERSION}"
 			VALUE "FileDescription", "Coop Link DS (based on melonDS)"
 			VALUE "InternalName", "SDnolem"

@@ -1242,7 +1242,7 @@ struct Net
         lastBeacon = frame;
         melonDS::u8 buf[32]; memset(buf, 0, sizeof(buf));
         memcpy(buf, "PLATMP", 6); buf[6] = WIREVER; buf[7] = players;
-        char nm[24]; DWORD n = 24; if (!GetComputerNameA(nm, &n)) { strcpy(nm, "melonDS"); n = 7; }
+        char nm[24]; DWORD n = 24; if (!GetComputerNameA(nm, &n)) { strcpy(nm, "Coop Link DS"); n = 7; }
         memcpy(buf + 8, nm, (n < 24) ? n : 23);
         sockaddr_in a; memset(&a, 0, sizeof(a));
         a.sin_family = AF_INET; a.sin_port = htons(7821); a.sin_addr.s_addr = INADDR_BROADCAST;
@@ -1817,7 +1817,7 @@ void CoopPump()
 
     if (PmdCoopExplorers::Active())
     {
-        len = PmdCoopExplorers::BuildPacket(out + 4, 64);
+        len = PmdCoopExplorers::BuildPacket(out + 4, 1400);
         if (len > 0)
         {
             out[0] = PmdCoopExplorers::kTag;
