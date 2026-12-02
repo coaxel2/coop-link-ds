@@ -57,6 +57,7 @@ const u32 kGroundX = 0x021295B4;        // s32 : DÉFILEMENT de la carte (pas la
 const u32 kGroundLives = 0x0210EB7C;
 const u32 kLiveSize = 0x1F0, kLiveKind = 2, kLiveSpecies = 8, kLiveBox0 = 0x144, kLiveBox1 = 0x14C;
 const int kLiveCount = 0x18;
+const int kLiveScriptedMate = 34;   // genre du partenaire PNJ scripté de la cour de la base (VU, Bulbizarre, entrée 3)
 // Ancre du sprite (les pieds, 128,108 quand le défilement suit le héros) par rapport au centre de la boîte, moins le défilement.
 const int kGAnchorDx = -1, kGAnchorDy = 0;
 const u32 kGroundMap = 0x02129580;      // u16 : carte du sol, en tête de la structure qui garde la position du héros (x en +0x34)
@@ -274,6 +275,7 @@ struct DrawItem { int sx, sy; std::shared_ptr<Sprite> spr; char name[24]; };
 std::mutex gDrawMx;
 std::vector<DrawItem> gDraw;
 int gDbgDraw = 0, gDbgFree = 1;
+bool wasAnyIn = false;                   // quelqu'un (nous ou un ami) était dans un donjon à l'image précédente (graine de l'hôte)
 
 struct State
 {
@@ -382,6 +384,16 @@ void readLocal()
                     if (r16(a, pid) && (int)pid == k && r16(a + kLiveKind, pk) && (s16)pk >= 6 && (s16)pk <= 9 && r16(a + kLiveSpecies, ps) && ps &&
                         liveCentre(a, px, py))
                     { p.mate = 1; p.mx = px; p.my = py; break; }
+                }
+                // Cour de la base (jour 2) : le partenaire est un PNJ scripté (genre 34, entrée 3, VU), pas l'entrée 1 ou 2.
+                for (int k = 3; k < kLiveCount && !p.mate; k++)
+                {
+                    const u32 a = lives + kLiveSize * k;
+                    u32 pid = 0, pk = 0, ps = 0;
+                    s32 px = 0, py = 0;
+                    if (r16(a, pid) && (int)pid == k && r16(a + kLiveKind, pk) && (s16)pk == kLiveScriptedMate && r16(a + kLiveSpecies, ps) && ps &&
+                        ps != spc && liveCentre(a, px, py))
+                    { p.mate = 1; p.mx = px; p.my = py; }
                 }
             }
         }
@@ -667,18 +679,21 @@ void PmdCoopBlue::FrameUpdate(NDS* nds)
     }
     gS.active = true;
     readLocal();
-    // L'hôte tire une graine neuve chaque fois qu'il revient hors donjon, la garde dans un donjon.
-    static Mode prev = kNone;
+    // L'hôte tire une graine neuve quand plus personne n'est dans un donjon (lui ni un ami) : toute nouvelle entrée donne alors de
+    // nouveaux étages, les mêmes pour ceux qui entrent ensuite pendant que quelqu'un y est (l'invité qui entre le premier garde la
+    // graine que l'hôte lui a annoncée, l'hôte la reprend en entrant).
+    bool anyIn = gS.me.mode == kDungeon;
+    for (int r = 0; r <= 8; r++) anyIn = anyIn || (gS.remotes[r].active && !gS.remotes[r].ghost && gS.remotes[r].p.mode == kDungeon);
     if (gS.myRole == 1 && gS.peers > 0)
     {
-        if (!gS.hostSeed || (prev == kDungeon && gS.me.mode == kGround))
+        if (!gS.hostSeed || (wasAnyIn && !anyIn))
         {
             static std::mt19937 rng{ std::random_device{}() };
             gS.hostSeed = (rng() & 0xFFFFFF) | 1;
         }
     }
     else if (gS.peers == 0 && !gS.labSeed) gS.hostSeed = 0;
-    if (gS.me.mode != kNone) prev = (Mode)gS.me.mode;
+    wasAnyIn = anyIn;
     updatePatch();
     if (gS.me.mode == kDungeon) r32(kPreseedState, gS.dbgSeed);
     followFoes();
@@ -841,8 +856,8 @@ void PmdCoopBlue::DebugString(char* out, int max)
              gS.myRole, gS.peers, gS.hostSeed, gS.labSeed, gS.patched ? 1 : 0, gS.dbgSeed, gDbgDraw, gDbgFree,
              gS.me.mate, gS.me.mx, gS.me.my, gS.me.cx, gS.me.cy, (int)gS.foes.size(), (int)gS.dead.size(), gS.sharedKos, gS.sharedExp, gS.hpSyncs);
     const size_t l = strlen(out);
-    if (l + 1 < (size_t)max) snprintf(out + l, max - l, "%s spr=%dx%d,%d,%d mspr=%dx%d,%d,%d npx=%d,%d", bg, gS.mySpr.w, gS.mySpr.h, gS.mySpr.ox, gS.mySpr.oy, gS.myMateSpr.w, gS.myMateSpr.h, gS.myMateSpr.ox, gS.myMateSpr.oy,
-                 (int)std::count_if(gS.mySpr.idx.begin(), gS.mySpr.idx.end(), [](u8 v) { return v != 0; }), (int)std::count_if(gS.myMateSpr.idx.begin(), gS.myMateSpr.idx.end(), [](u8 v) { return v != 0; }));
+    if (l + 1 < (size_t)max) snprintf(out + l, max - l, "%s spr=%dx%d,%d,%d mspr=%dx%d,%d,%d npx=%d,%d any=%d", bg, gS.mySpr.w, gS.mySpr.h, gS.mySpr.ox, gS.mySpr.oy, gS.myMateSpr.w, gS.myMateSpr.h, gS.myMateSpr.ox, gS.myMateSpr.oy,
+                 (int)std::count_if(gS.mySpr.idx.begin(), gS.mySpr.idx.end(), [](u8 v) { return v != 0; }), (int)std::count_if(gS.myMateSpr.idx.begin(), gS.myMateSpr.idx.end(), [](u8 v) { return v != 0; }), wasAnyIn ? 1 : 0);
     for (int r = 0; r <= 8; r++)
     {
         const Remote& R = gS.remotes[r];

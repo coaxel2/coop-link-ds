@@ -694,12 +694,26 @@ MainWindow::MainWindow(int id, EmuInstance* inst, QWidget* parent) :
     {
         // A tool window that takes no focus: Qt gives it that style from its very
         // first appearance (set by hand, Qt would replace it when showing it).
-        setWindowFlags(windowFlags() | Qt::Tool | Qt::WindowDoesNotAcceptFocus);
+        setWindowFlags(windowFlags() | Qt::Tool | Qt::WindowDoesNotAcceptFocus | Qt::WindowTransparentForInput);
         setAttribute(Qt::WA_ShowWithoutActivating);
         setGeometry(-20000, 100, 540, 860);
     }
 
     show();
+
+    // macOS puts a window back on screen when it is shown (the pre-show geometry is
+    // overridden, seen on 2 December 2026: lab windows in the middle of the screen).
+    // Move it off screen again once shown, and make it fully transparent and deaf to
+    // the mouse, so even a window macOS clamps back never hides anything.  The lab
+    // captures read the emulator framebuffer, not the window.
+    if (B2Lab::Enabled())
+    {
+        setWindowOpacity(0.0);
+        auto hide = [this]() { move(-20000, 100); setWindowOpacity(0.0); };
+        QTimer::singleShot(0, this, hide);
+        QTimer::singleShot(300, this, hide);
+        QTimer::singleShot(1000, this, hide);
+    }
 
     // Multi-instance: separate PROCESSES each think they are instance 0
     // (melonDS instance ids are per-process), so both restore the same
@@ -723,7 +737,7 @@ MainWindow::MainWindow(int id, EmuInstance* inst, QWidget* parent) :
                     slot = 1;   // another process already owns the spot
             }
         }
-        if (slot > 0)
+        if (slot > 0 && !B2Lab::Enabled())
         {
             QTimer::singleShot(400, this, [this, slot]() {
                 int step = frameGeometry().width() + 8;

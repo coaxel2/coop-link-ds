@@ -31,6 +31,8 @@
 #include <string.h>
 
 #include <optional>
+#include <atomic>
+#include <memory>
 #include <thread>
 #include <chrono>
 #include <mutex>
@@ -79,6 +81,7 @@
 #include "ModRoulette.h"
 #include "ModNuzlocke.h"
 #include "CoopCable.h"
+#include "CoopRescue.h"
 
 using namespace melonDS;
 
@@ -974,6 +977,33 @@ struct Net
     struct AcceptLink { RelayLink l; int slot = -1; int ticket = 0; };
     AcceptLink acc[7];
 
+    // ---- mailbox: the host lost the relay and its room with it ----
+    // A joiner keeps a room of its own on the relay (a "mailbox") and tells the host its code (control frame
+    // 0xFB: [0xFB][len][code]).  When the host gets a new room after a loss, it drops the new code into every
+    // joiner's mailbox ("PMCOOP NEWCODE <code>") and the joiners redial there.  The same scheme as the GBA and
+    // 3DS mods.  Not covered (no relay support): both sides losing the relay at the same moment.
+    RelayLink mbx;                      // joiner: its mailbox's control connection
+    RelayLink mbAcc;                    // joiner: the connection that reads the host's new code
+    char mbCode[8] = "";                // joiner: its mailbox code
+    bool mbAccGotOk = false;
+    melonDS::u32 mbSeenMs = 0, mbRetryMs = 0;
+    SOCKET mbSentOn = INVALID_SOCKET;   // joiner: the host link the code was sent on
+    char boxCode[7][8] = {};            // host: each joiner's mailbox
+    struct PostLink { RelayLink l; int phase = 0; melonDS::u32 t = 0, retryAt = 0; int tries = 0; bool want = false; };
+    PostLink post[7];                   // host: the links carrying the new code to the mailboxes
+    bool postPending = false;           // host: a new room code to tell
+
+    // ---- fallback channel: host and joiners lose the relay together, no mailbox survives ----
+    // The host drops its new room code on the project's server (CoopRescue.h) under "first code:secret"; the
+    // secret goes to each joiner at the start in a control frame [0xFA][37][first code 5][secret 32].  A joiner
+    // without a room asks the server every few seconds.
+    char rescueOrigin[8] = "";
+    char rescueSecret[40] = "";
+    SOCKET rescueSentOn[7] = { INVALID_SOCKET, INVALID_SOCKET, INVALID_SOCKET, INVALID_SOCKET, INVALID_SOCKET, INVALID_SOCKET, INVALID_SOCKET };
+    melonDS::u32 rescueNextMs = 0;
+    struct RescueAsk { std::atomic<bool> done{false}; std::string code; };
+    std::shared_ptr<RescueAsk> rescueAsk;
+
     // ---- lobby control frames (shared with the DeSmuME and BizHawk forks) ----
     //   name: [0xFE][role][ping u16 LE][len u8][name]   ping: [0xFD][role][tick u32 LE]
     //   pong: [0xFC][role][tick u32 LE]  (the receiver echoes a ping straight back)
@@ -1074,6 +1104,26 @@ struct Net
             pongRx++;
             return true;
         }
+        if (n == 39 && rx[0] == 0xFA)                   // the host's fallback key (joiner side)
+        {
+            if (myRole() != 1 && rx[1] == 37)
+            {
+                char o[8], sec[40]; memcpy(o, rx + 2, 5); o[5] = 0; memcpy(sec, rx + 7, 32); sec[32] = 0;
+                if (CoopRescue::codeOk(o) && CoopRescue::secretOk(sec)) { setStr(rescueOrigin, o); snprintf(rescueSecret, sizeof(rescueSecret), "%s", sec); }
+            }
+            return true;
+        }
+        if (n >= 7 && rx[0] == 0xFB)                    // a joiner's mailbox code (host side)
+        {
+            if (myRole() == 1 && pi >= 0 && pi < 7 && rx[1] == 5)
+            {
+                char c[8]; memcpy(c, rx + 2, 5); c[5] = 0;
+                bool ok = true;
+                for (int k = 0; k < 5; k++) if (!isalnum((unsigned char)c[k])) ok = false;
+                if (ok) { setStr(boxCode[pi], c); }
+            }
+            return true;
+        }
         if (n >= 5 && rx[0] == 0xFE)                    // lobby name announce
         {
             int r = rx[1];
@@ -1125,7 +1175,7 @@ struct Net
             melonDS::u8 tag = 0;
             melonDS::u32 n = peekFrame(pi, tag);
             if (!n || n > 64) return;
-            if (tag != 0xFF && tag != 0xFE && tag != 0xFD && tag != 0xFC) return;
+            if (tag != 0xFF && tag != 0xFE && tag != 0xFD && tag != 0xFC && tag != 0xFB && tag != 0xFA) return;
             melonDS::u8 buf[64];
             melonDS::u32 got = recvFrame(pi, buf, sizeof(buf));
             if (!got) return;
@@ -1340,14 +1390,19 @@ struct Net
         char m[128];
         snprintf(m, sizeof(m), "%s", relayErrText(tok));
         setMsg(m);
-        if (relayErrTerminal(tok))
+        // A joiner with a mailbox is not stuck on a vanished room: the host tells it the new one.
+        const bool waitNew = !strcmp(who, "join") && !strcmp(tok, "NOROOM") && (mbCode[0] || rescueSecret[0]);
+        if (waitNew) snprintf(m, sizeof(m), "waiting for the host's new room");
+        if (waitNew) setMsg(m);
+        if (relayErrTerminal(tok) && !waitNew)
         {
             onlineFatal = true;
             printf("[BR] online %s: %s (ERR %s) - stopping\n", who, m, tok);
         }
         else
         {
-            onlineRetryMs = now + RELAY_RETRY_MS;
+            // Waiting for the host's new room: slowly, the relay counts the wrong codes of one address.
+            onlineRetryMs = now + (waitNew ? 20000 : RELAY_RETRY_MS);
             printf("[BR] online %s: %s (ERR %s)\n", who, m, tok);
         }
         fflush(stdout);
@@ -1433,9 +1488,135 @@ struct Net
         }
     }
 
+    // Host: the new room code to every joiner's mailbox, retried (the relay rate-limits, a mailbox may be busy).
+    void postTick(melonDS::u32 now)
+    {
+        if (postPending && ctl.st == RL_UP && roomCode[0])
+        {
+            postPending = false;
+            for (int i = 0; i < 7; i++)
+                if (boxCode[i][0] && !peers[i].up) { post[i].want = true; post[i].tries = 10; post[i].retryAt = 0; }
+        }
+        for (int i = 0; i < 7; i++)
+        {
+            PostLink& pl = post[i];
+            if (pl.want && pl.l.st == RL_DEAD && now >= pl.retryAt && ctl.st == RL_UP && roomCode[0])
+            {
+                if (peers[i].up || pl.tries <= 0) { pl.want = false; continue; }
+                char hello[160];
+                snprintf(hello, sizeof(hello), "PMRELAY1 JOIN %s %d %s\n", boxCode[i], (int)WIREVER, lobbyName);
+                pl.tries--;
+                if (pl.l.begin(relayAddr, hello, now)) { pl.phase = 1; pl.t = now; }
+                else pl.retryAt = now + RELAY_RETRY_MS;
+            }
+            if (pl.l.st == RL_DEAD) continue;
+            bool bad = !pl.l.pump() || pl.l.overflow() || now - pl.t > 20000;
+            std::string line;
+            if (!bad && pl.phase == 1 && pl.l.takeLine(line))
+            {
+                if (line.compare(0, 2, "OK") == 0)
+                {
+                    pl.l.out += std::string("PMCOOP NEWCODE ") + roomCode + "\n";
+                    pl.phase = 2; pl.t = now;
+                    printf("[BR] online host: new room code %s told to mailbox %s\n", roomCode, boxCode[i]);
+                    fflush(stdout);
+                }
+                else bad = true;
+            }
+            if (!bad && pl.phase == 2 && pl.l.out.empty() && now - pl.t > 1500) { pl.want = false; bad = true; }   // sent: the mailbox closes by itself
+            if (bad) { pl.l.close(); pl.phase = 0; pl.retryAt = now + RELAY_RETRY_MS; }
+        }
+    }
+
+    // Joiner: keep a mailbox up while linked, tell the host its code, and take the host's new code when it comes.
+    void mailboxTick(melonDS::u32 now)
+    {
+        if (mbAcc.st != RL_DEAD)
+        {
+            bool bad = !mbAcc.pump() || mbAcc.overflow() || now - mbAcc.startMs > 20000;
+            std::string line;
+            while (!bad && mbAcc.takeLine(line))
+            {
+                if (!mbAccGotOk)
+                {
+                    if (line.compare(0, 2, "OK") == 0) mbAccGotOk = true; else bad = true;
+                }
+                else if (line.compare(0, 15, "PMCOOP NEWCODE ") == 0)
+                {
+                    char c[8] = {0}; size_t k = 0;
+                    for (size_t q = 15; q < line.size() && k < 5; q++)
+                    {
+                        char ch = line[q];
+                        if (!isalnum((unsigned char)ch)) break;
+                        c[k++] = (ch >= 'a' && ch <= 'z') ? (char)(ch - 'a' + 'A') : ch;
+                    }
+                    if (k == 5)
+                    {
+                        setStr(roomCode, c);
+                        onlineFatal = false; onlineRetryMs = 0;
+                        jlink.close();
+                        setMsg("the host has a new room, redialling");
+                        printf("[BR] online join: the host's new room code is %s\n", roomCode);
+                        fflush(stdout);
+                    }
+                    bad = true;
+                }
+            }
+            if (bad) { mbAcc.close(); mbAccGotOk = false; }
+        }
+        if (mbx.st == RL_DEAD)
+        {
+            if (!peers[0].up || now < mbRetryMs) return;
+            char hello[160];
+            snprintf(hello, sizeof(hello), "PMRELAY1 HOST %d %s\n", (int)WIREVER, lobbyName);
+            mbCode[0] = 0;
+            if (!mbx.begin(relayAddr, hello, now)) { mbRetryMs = now + RELAY_RETRY_MS; return; }
+            mbSeenMs = now;
+            return;
+        }
+        bool bad = !mbx.pump() || mbx.overflow();
+        if (!bad && mbx.st != RL_UP && now - mbx.startMs > RELAY_HS_MS) bad = true;
+        if (!bad && mbx.st == RL_UP && now - mbSeenMs > 120000) bad = true;
+        std::string line;
+        while (!bad && mbx.takeLine(line))
+        {
+            mbSeenMs = now;
+            char v[32] = {0}, t[64] = {0};
+            sscanf(line.c_str(), "%31s %63s", v, t);
+            if (!strcmp(v, "OK") && strlen(t) == 5) { mbx.st = RL_UP; setStr(mbCode, t); mbSentOn = INVALID_SOCKET; }
+            else if (!strcmp(v, "PING")) mbx.out += "PONG\n";
+            else if (!strcmp(v, "JOIN") && mbAcc.st == RL_DEAD && mbCode[0])
+            {
+                char hello[128];
+                snprintf(hello, sizeof(hello), "PMRELAY1 ACCEPT %s %d\n", mbCode, atoi(t));
+                if (mbAcc.begin(relayAddr, hello, now)) mbAccGotOk = false;
+            }
+            else if (!strcmp(v, "ERR")) bad = true;
+        }
+        if (bad) { mbx.close(); mbCode[0] = 0; mbRetryMs = now + RELAY_RETRY_MS; return; }
+        if (mbx.st == RL_UP && mbCode[0] && peers[0].up && peers[0].s != mbSentOn)
+        {
+            melonDS::u8 f[7] = { 0xFB, 5, 0, 0, 0, 0, 0 };
+            memcpy(f + 2, mbCode, 5);
+            enqueue(0, f, 7);
+            mbSentOn = peers[0].s;
+        }
+    }
+
     void hostOnlineTick(melonDS::u32 now)
     {
         for (int i = 0; i < 7; i++) acceptTick(i, now);
+        postTick(now);
+        for (int i = 0; i < 7; i++)
+        {
+            if (rescueSecret[0] && peers[i].up && peers[i].s != rescueSentOn[i])
+            {
+                melonDS::u8 f[39] = { 0xFA, 37 };
+                memcpy(f + 2, rescueOrigin, 5); memcpy(f + 7, rescueSecret, 32);
+                enqueue(i, f, 39);
+                rescueSentOn[i] = peers[i].s;
+            }
+        }
 
         if (ctl.st == RL_DEAD)
         {
@@ -1476,6 +1657,19 @@ struct Net
                 printf("[BR] online room code %s on %s\n", roomCode, relaySrv);
                 fflush(stdout);
                 writeCodeFile();
+                postPending = true;
+                if (!rescueSecret[0]) { snprintf(rescueSecret, sizeof(rescueSecret), "%s", CoopRescue::newSecret().c_str()); setStr(rescueOrigin, roomCode); }
+                else if (strcmp(roomCode, rescueOrigin))
+                {
+                    std::string o = rescueOrigin, sec = rescueSecret, c = roomCode;
+                    std::thread([o, sec, c]() {
+                        for (int i = 0; i < 6; i++)
+                        {
+                            if (CoopRescue::put(o, sec, c)) return;
+                            std::this_thread::sleep_for(std::chrono::seconds(5));
+                        }
+                    }).detach();
+                }
             }
             else if (!strcmp(v, "JOIN")) startAccept(atoi(t), now);
             else if (!strcmp(v, "PING")) ctl.out += "PONG\n";
@@ -1512,7 +1706,31 @@ struct Net
             printf("[BR] online join: room code %s read from %s\n", roomCode, codeFile);
             fflush(stdout);
         }
+        mailboxTick(now);
         if (peers[0].up) return;                // spliced: normal joiner behaviour
+
+        if (rescueAsk && rescueAsk->done)
+        {
+            const std::string fresh = rescueAsk->code;
+            rescueAsk.reset();
+            if (!fresh.empty() && fresh != roomCode)
+            {
+                setStr(roomCode, fresh.c_str());
+                onlineFatal = false; onlineRetryMs = 0;
+                jlink.close();
+                setMsg("the host has a new room, redialling");
+                printf("[BR] online join: the host's new room code is %s (fallback channel)\n", roomCode);
+                fflush(stdout);
+            }
+        }
+        if (!rescueAsk && rescueSecret[0] && now >= rescueNextMs)
+        {
+            rescueNextMs = now + 5000;
+            auto ask = std::make_shared<RescueAsk>();
+            rescueAsk = ask;
+            std::string o = rescueOrigin, sec = rescueSecret;
+            std::thread([ask, o, sec]() { ask->code = CoopRescue::get(o, sec); ask->done = true; }).detach();
+        }
 
         if (jlink.st == RL_DEAD)
         {
@@ -1742,7 +1960,11 @@ struct Net
         for (int i=0;i<7;i++) dropPeer(i);
         if (beaconTx != INVALID_SOCKET) { closesocket(beaconTx); beaconTx = INVALID_SOCKET; }
         if (listener != INVALID_SOCKET) { closesocket(listener); listener = INVALID_SOCKET; }
-        ctl.close(); jlink.close();
+        ctl.close(); jlink.close(); mbx.close(); mbAcc.close(); mbCode[0] = 0; mbSentOn = INVALID_SOCKET;
+        for (int i=0;i<7;i++) { post[i].l.close(); post[i].phase = 0; post[i].want = false; boxCode[i][0] = 0; }
+        postPending = false;
+        rescueOrigin[0] = 0; rescueSecret[0] = 0; rescueAsk.reset();
+        for (int i=0;i<7;i++) rescueSentOn[i] = INVALID_SOCKET;
         for (int i=0;i<7;i++) { acc[i].l.close(); acc[i].slot = -1; acc[i].ticket = 0; }
         roomCode[0] = 0; onlineFatal = false; onlineRetryMs = 0; codeWait = false;
         assignedRole = 0;
