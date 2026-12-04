@@ -17,10 +17,10 @@ FILETYPE VFT_APP
 			VALUE "CompanyName", "Coop Link"
 			VALUE "FileVersion", "${melonDS_VERSION}"
 			VALUE "FileDescription", "Coop Link DS (based on melonDS)"
-			VALUE "InternalName", "SDnolem"
+			VALUE "InternalName", "Coop Link DS"
 			VALUE "LegalCopyright", "2016-2025 melonDS team"
 			VALUE "LegalTrademarks", ""
-			VALUE "OriginalFilename", "melonDS.exe"
+			VALUE "OriginalFilename", "Coop Link DS.exe"
 			VALUE "ProductName", "Coop Link DS"
 			VALUE "ProductVersion", "${melonDS_VERSION}"
 		}

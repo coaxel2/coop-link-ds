@@ -12,6 +12,7 @@
 #include "Gen4Chars.h"
 
 #include "CoopNuzlocke.h"
+#include "CoopNotice.h"
 #include "NDS.h"
 #include "NDSCart.h"
 
@@ -627,6 +628,10 @@ void ModNuzlocke::PeerJoined()
 
 void ModNuzlocke::Draw(u32* top, u32*)
 {
+    if (top)
+        CoopNotice::draw(256, 192, [top](int x, int y, u8 r, u8 g, u8 b) {
+            top[y * 256 + x] = 0xFF000000u | (u32(r) << 16) | (u32(g) << 8) | u32(b);
+        });
     if (!gN.enabled || !top) return;
     std::lock_guard<std::mutex> g(gN.lock);
     gN.engine.draw(256, 192, [top](int x, int y, u8 r, u8 g, u8 b) {

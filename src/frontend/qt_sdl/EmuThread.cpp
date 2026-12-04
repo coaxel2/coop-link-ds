@@ -82,6 +82,7 @@
 #include "ModNuzlocke.h"
 #include "CoopCable.h"
 #include "CoopRescue.h"
+#include "CoopNotice.h"
 
 using namespace melonDS;
 
@@ -1253,6 +1254,7 @@ struct Net
     {
         WSADATA w; WSAStartup(MAKEWORD(2,2), &w);
         mode = 2; online = 2; started = true;
+        CoopNotice::reset();
         relayAddr = addr;
         setStr(relaySrv, disp);
         if (name && name[0]) setStr(lobbyName, name);
@@ -1388,6 +1390,17 @@ struct Net
     void applyErr(const char* tok, melonDS::u32 now, const char* who)
     {
         char m[128];
+        // A first try that never linked, with a code the relay does not know: the player is told in the game
+        // (CoopNotice.h), and it is tried again slowly, in case the host starts its game after.
+        if (!strcmp(who, "join") && !strcmp(tok, "NOROOM") && !CoopNotice::everLinked().load())
+        {
+            CoopNotice::roomMissing();
+            setMsg("unknown code, check it");
+            onlineRetryMs = now + 15000;
+            printf("[BR] online join: unknown room code %s (ERR NOROOM), banner shown, retrying slowly\n", roomCode);
+            fflush(stdout);
+            return;
+        }
         snprintf(m, sizeof(m), "%s", relayErrText(tok));
         setMsg(m);
         // A joiner with a mailbox is not stuck on a vanished room: the host tells it the new one.
@@ -1769,6 +1782,7 @@ struct Net
             {
                 melonDS::u32 leftover = (melonDS::u32)jlink.in.size();
                 installLink(jlink, 0);
+                CoopNotice::linked();
                 char m[128]; snprintf(m, sizeof(m), "room %s (connected)", roomCode);
                 setMsg(m);
                 printf("[BR] online join: spliced into room %s (%u leftover byte(s))\n",
@@ -1967,6 +1981,7 @@ struct Net
         for (int i=0;i<7;i++) rescueSentOn[i] = INVALID_SOCKET;
         for (int i=0;i<7;i++) { acc[i].l.close(); acc[i].slot = -1; acc[i].ticket = 0; }
         roomCode[0] = 0; onlineFatal = false; onlineRetryMs = 0; codeWait = false;
+        CoopNotice::reset();
         assignedRole = 0;
         mode = 0;
     }
